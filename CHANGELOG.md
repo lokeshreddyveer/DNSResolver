@@ -30,7 +30,7 @@ First public source release. Baseline for roadmap Phase 4 (tag `build-66`).
 - A failure on the previous network no longer starts a fallback cool-down on the new one.
 
 ### Known issues
-- Not leak-proof and not fully fail-closed: see the README's known macOS limitations.
+- Not leak-proof and not fully fail-closed: see [What macOS does not let this app enforce](Documentation/Security/strict-encrypted-dns.md#what-macos-does-not-let-this-app-enforce).
 - Live checks still required before a final release: VPN kill switch after an unexpected drop, sleep and wake, reboot, Native
   engine approval, slow and blocked-transport routes, IPv6-only networks (NAT64/CLAT).
 - The temporary-exception domain field can be offered one-time-code AutoFill by macOS.

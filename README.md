@@ -8,11 +8,6 @@ DNS-over-QUIC, DNS-over-HTTP/3 or Oblivious DoH. It can also filter lookups loca
 DNS is never used as a transport or as a fallback: if the chosen resolver cannot be reached, lookups fail instead of going
 somewhere else.
 
-> **Status:** under active development. The current baseline is **Build 66** (version 0.1.0, tag `build-66`). Phases 0 to 3
-> of the [roadmap](Documentation/ROADMAP.md) are complete. Signed binaries are not published yet; build from source.
-> Read [Known macOS limitations](#known-macos-limitations) before relying on it: **the app is not leak-proof and not fully
-> fail-closed.**
-
 ## Features
 
 **Encrypted DNS only**
@@ -45,29 +40,6 @@ somewhere else.
   retired and the resolver is verified again on the new one.
 - Truthful status: **Active** only after the resolver answered a real encrypted query; otherwise **Unverified** or
   **Degraded**, with the reason.
-
-## Known macOS limitations
-
-These are limits of the platform or of this version. The app's status does not hide them.
-
-- **Not fail-closed during an extension crash or restart.** A DNS proxy provider is not a fail-closed mechanism. In testing,
-  after the proxy extension was killed, macOS sent DNS queries to the network's own resolver in plaintext during a gap of
-  about one second before the extension restarted. Local filtering is bypassed during that gap too. No supported API closes it.
-- **VPN tunnel providers.** With a third-party packet-tunnel VPN connected, lookups made by the VPN's own tunnel process were
-  observed going out in plaintext without being handed to the proxy. The app has no API to intercept them.
-- **Other bypasses.** Apps with their own encrypted DNS (for example browsers with secure DNS turned on), traffic sent
-  straight to IP addresses, and VPNs that capture DNS themselves do not go through the app. Before the proxy is first
-  enabled, and after "Restore system DNS", DNS is whatever macOS had.
-- **Approvals.** macOS asks once to approve the system extension and the DNS settings; the app cannot approve them itself.
-- **Protocol coverage.** DNSCrypt is unavailable, because its certificate is fetched with an unencrypted lookup. AdGuard DNS is
-  not offered over DoQ, because it accepted the QUIC handshake but did not answer queries in testing. DoT pipelining is
-  disabled; ordinary DoT works.
-- **Not yet verified live:** VPN kill-switch behaviour after an unexpected VPN drop, sleep and wake, reboot, Native engine
-  approval, slow and blocked-transport routes, and IPv6-only networks (NAT64/DNS64, 464XLAT). These are mandatory checks
-  before a final release; see the [roadmap](Documentation/ROADMAP.md).
-
-More detail: [Strict encrypted DNS policy](Documentation/Security/strict-encrypted-dns.md) and
-[Threat model](Documentation/Security/threat-model.md).
 
 ## Architecture
 

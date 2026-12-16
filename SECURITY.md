@@ -28,7 +28,7 @@ In scope:
 - parsing of DNS messages, filter lists, profiles and imported configuration;
 - filter-list downloads (redirects, size limits, name resolution).
 
-The [known macOS limitations](README.md#known-macos-limitations) are documented platform behaviour. A report that shows one of
+The limitations in [What macOS does not let this app enforce](Documentation/Security/strict-encrypted-dns.md#what-macos-does-not-let-this-app-enforce) are documented platform behaviour. A report that shows one of
 them happening in a new way, or a way to close one, is welcome.
 
 ## Security design
