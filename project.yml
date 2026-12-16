@@ -1,0 +1,147 @@
+name: DNSResolver
+options:
+  bundleIdPrefix: com.dnsresolver
+  deploymentTarget:
+    macOS: "15.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
+    ENABLE_HARDENED_RUNTIME: YES
+    ARCHS: "arm64 x86_64"
+    ONLY_ACTIVE_ARCH: NO
+configs:
+  Debug: debug
+  Release: release
+  Production: release
+packages:
+  DNSKit:
+    path: Packages/DNSKit
+targets:
+  DNSResolver:
+    type: application
+    platform: macOS
+    sources: [Apps/macOS/Sources, Apps/macOS/Resources]
+    dependencies:
+      - package: DNSKit
+        product: DNSCore
+      - package: DNSKit
+        product: DNSProviders
+      - package: DNSKit
+        product: DNSDiagnostics
+      - package: DNSKit
+        product: Persistence
+      - package: DNSKit
+        product: DesignSystem
+      - package: DNSKit
+        product: PlatformMacOS
+      - target: DNSResolverProxy
+        embed: true
+        codeSign: false
+    info:
+      path: Apps/macOS/Info.plist
+      properties:
+        CFBundleDisplayName: DNS Resolver
+        CFBundleIconFile: AppIcon
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "66"
+        LSApplicationCategoryType: public.app-category.utilities
+        LSMinimumSystemVersion: "15.0"
+        NSHumanReadableCopyright: ""
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.dnsresolver.app
+        PRODUCT_NAME: DNS Resolver
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGNING_ALLOWED: NO
+      configs:
+        Debug:
+          CODE_SIGN_ENTITLEMENTS: Configuration/Entitlements/Development.entitlements
+        Release:
+          CODE_SIGN_ENTITLEMENTS: Configuration/Entitlements/Development.entitlements
+        # Production needs the DNS Settings capability + Developer ID profile (final integration phase).
+        Production:
+          CODE_SIGN_ENTITLEMENTS: Configuration/Entitlements/Production.entitlements
+          # Size (binary size audit, Build 50): strip the shipped product (the build action alone never strips), drop unreferenced
+          # code, and export no symbols from the executable (nothing looks symbols up by name). dSYMs are still produced before stripping.
+          DEPLOYMENT_POSTPROCESSING: YES
+          STRIP_INSTALLED_PRODUCT: YES
+          STRIP_STYLE: all
+          DEAD_CODE_STRIPPING: YES
+          LD_EXPORT_SYMBOLS: NO
+  DNSResolverProxy:
+    type: system-extension
+    platform: macOS
+    # The extension's build number comes from its own inputs (Scripts/extension-version.sh), never from the app's.
+    configFiles:
+      Debug: Configuration/Build/ExtensionVersion.xcconfig
+      Release: Configuration/Build/ExtensionVersion.xcconfig
+      Production: Configuration/Build/ExtensionVersion.xcconfig
+    sources: [Apps/macOS/ProxyExtension]
+    dependencies:
+      - package: DNSKit
+        product: DNSCore
+      - package: DNSKit
+        product: DNSProxyCore
+    info:
+      path: Apps/macOS/ProxyExtension/Info.plist
+      properties:
+        CFBundleDisplayName: DNS Resolver Proxy
+        CFBundlePackageType: SYSX
+        NSSystemExtensionUsageDescription: DNS Resolver uses this extension to forward the Mac's DNS lookups to the resolver you chose.
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "$(EXTENSION_BUILD)"
+        LSMinimumSystemVersion: "15.0"
+        NetworkExtension:
+          # Unique per extension build (D37-01, FB17032197): <signed app group>.xpc.b<EXTENSION_BUILD>. See ControlServiceName.
+          NEMachServiceName: X4MH29QNRS.group.com.dnsresolver.app.xpc.b$(EXTENSION_BUILD)
+          NEProviderClasses:
+            com.apple.networkextension.dns-proxy: $(PRODUCT_MODULE_NAME).DNSProxyProvider
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.dnsresolver.app.dnsproxy
+        PRODUCT_NAME: com.dnsresolver.app.dnsproxy
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGN_ENTITLEMENTS: Configuration/Entitlements/Proxy.entitlements
+        SKIP_INSTALL: YES
+      configs:
+        Production:
+          # Size (binary size audit, Build 50): strip the shipped product (the build action alone never strips), drop unreferenced
+          # code, and export no symbols from the executable (nothing looks symbols up by name). dSYMs are still produced before stripping.
+          DEPLOYMENT_POSTPROCESSING: YES
+          STRIP_INSTALLED_PRODUCT: YES
+          STRIP_STYLE: all
+          DEAD_CODE_STRIPPING: YES
+          LD_EXPORT_SYMBOLS: NO
+  DNSResolverUITests:
+    type: bundle.ui-testing
+    platform: macOS
+    sources: [Apps/macOS/UITests]
+    dependencies:
+      - target: DNSResolver
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.dnsresolver.app.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        ENABLE_HARDENED_RUNTIME: NO
+schemes:
+  DNSResolver:
+    build:
+      targets:
+        DNSResolver: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets: [DNSResolverUITests]
+      # No automatic full-screen screenshots or screen recordings; tests attach app-window captures themselves.
+      captureScreenshotsAutomatically: false
+    archive:
+      config: Production
