@@ -121,7 +121,7 @@ Swift Collections and Swift System. Their licences, and that of the bundled Publ
 ## License
 
 DNS Resolver is free to use, and its source is public so that it can be read and audited, but it is not open source.
-Copyright © 2026 Lokesh Reddy Veerabhadra (Reddy Apps). All rights reserved. [LICENSE](LICENSE) says what you may do; anything
+Copyright © 2026 Reddy Apps. All rights reserved. [LICENSE](LICENSE) says what you may do; anything
 else, including redistribution and commercial reuse, needs permission.
 
 The Build 66 snapshot (tag `build-66`) was published under the Apache License 2.0 and stays under it for anyone who has it.
