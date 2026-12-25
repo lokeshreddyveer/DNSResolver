@@ -1,10 +1,12 @@
+import AppKit
 import DNSCore
 import DesignSystem
+import DNSFilterCore
 import SwiftUI
 
 /// The topics of Setup & Help. Contextual "How to" links open Help at one of these.
 enum HelpTopic: String, CaseIterable, Identifiable {
-    case start, engines, filtering, profiles, vpn, compatibility, verify, restore, troubleshooting
+    case start, engines, filtering, profiles, vpn, compatibility, verify, restore, troubleshooting, acknowledgements
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -17,6 +19,7 @@ enum HelpTopic: String, CaseIterable, Identifiable {
         case .verify: "Check that it works"
         case .restore: "Go back to system DNS"
         case .troubleshooting: "Troubleshooting"
+        case .acknowledgements: "Acknowledgements"
         }
     }
     var symbol: String {
@@ -30,6 +33,7 @@ enum HelpTopic: String, CaseIterable, Identifiable {
         case .verify: "checkmark.seal"
         case .restore: "arrow.uturn.backward.circle"
         case .troubleshooting: "wrench.and.screwdriver"
+        case .acknowledgements: "doc.text"
         }
     }
 }
@@ -53,6 +57,22 @@ struct HelpView: View {
             .scrollEdgeFade()
             .onAppear { open(model.helpTopic, reader) }
             .onChange(of: model.helpTopic) { _, t in open(t, reader) }
+        }
+    }
+
+    /// Opens the licence text bundled with the list, in the default text viewer.
+    private func showLicence() {
+        guard let url = PublicSuffixList.licenceURL else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    /// Opens a text file from the app's Resources in TextEdit, which shows any plain text whatever its extension.
+    private func showBundled(_ name: String, _ ext: String?) {
+        guard let url = Bundle.main.url(forResource: name, withExtension: ext) else { return }
+        if let editor = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.TextEdit") {
+            NSWorkspace.shared.open([url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
+        } else {
+            NSWorkspace.shared.open(url)
         }
     }
 
@@ -117,10 +137,12 @@ struct HelpView: View {
             Para("Lists update by themselves once a day; **Automatic updates** in Lists & rules sets how often, or turns it off. Only lists that changed are downloaded again. Each list shows when it was last checked and changed; if an update fails, or a list suddenly loses most of its entries, the saved copy stays in use and the list says why. A list you add is checked first: you see how many of its lines can be used before it is added.")
             Para("Rules: block `||ads.example^`, allow `@@||ok.example^`, rewrite `||home.example^$dnsrewrite=192.168.1.5`. Wildcards (`||ads*.example^`), keywords (`*track*`), regular expressions (`/^ad[0-9]+\\./`), rules on answer addresses (`10.0.0.0/8`) and mappings (`nas.home = 192.168.1.5`) work too.")
             Para("Each lookup meets your rules first, on this Mac. A name your rules block or rewrite is answered here and never reaches your resolver. Any other name goes, encrypted, to the resolver you chose (a provider or your own profile), which can block it too. The answer is then checked here again: its aliases and addresses, and rebinding protection. So both layers apply: your rules and lists, and your resolver’s own blocking.")
-            Para("When rules disagree: a rewrite wins, then a temporary exception, then `$important` allow, `$important` block, allow, block. An answer whose alias or address is blocked is blocked too, unless the name itself was allowed.")
+            Para("When rules disagree: a rewrite wins, then an exception, then `$important` allow, `$important` block, allow, block. An answer whose alias or address is blocked is blocked too, unless the name itself was allowed.")
             Para("An allow rule here stops only this Mac’s filter. If your resolver blocks a name itself, its blocked answer still comes back; unblock it in the resolver’s own settings (for example the provider’s dashboard).")
             Para("**Rule groups** keep related rules together and switch them as one: on, off, on for a while, or during a **schedule** (weekly times, such as weekday evenings). A list can follow a schedule too, from its ⋯ menu. Schedules follow this Mac’s clock and time zone, including daylight-saving changes, and keep working while the app is closed; the DNS proxy switches them by itself.")
-            Para("**Test** in Lists & rules shows what this Mac’s filter would do with a name, which rule decides and where that rule comes from (a list, your rules or a rule group); it does not ask your resolver. **Temporary exceptions** allow a domain for up to 24 hours. **Rebinding protection** (off by default, under **Options**) stops public names from resolving to addresses on your own network.")
+            Para("**Test** in Lists & rules shows what this Mac’s filter would do with a name, which rule decides and where that rule comes from (a list, your rules or a rule group); it does not ask your resolver. **Exceptions** (under **Test** too) let one domain past this Mac’s filter, send it to another encrypted resolver, or both, for a set time or until you remove them; an exception for a whole public suffix (such as `co.uk`) is refused. An exception ends on time across sleep, app restarts and clock changes. After the Mac itself restarts, its time left is read from the clock, but never from earlier than the latest time the DNS proxy had already seen, so a clock set back while the Mac was off can lengthen it by at most that much; if the saved end times cannot be read after the restart, exceptions made before it end at once. The end shown in the list is the one the DNS proxy enforces, and is marked as not confirmed until the DNS proxy has reported it. **Rebinding protection** (off by default, under **Options**) stops public names from resolving to addresses on your own network.")
+            Para("**Settings → What applies now** reports each part on the running DNS proxy’s word. **Applied**: the extension confirmed exactly the routes and exceptions the app holds. Applied is about the configuration only: it does not say that a resolver answers. Each route (Settings → Domain routing) and each exception that uses another resolver says that on its own line, from the queries the DNS proxy has already sent through it: **reachable** (its latest encrypted exchange succeeded), **failing** (its latest exchanges failed; its names fail and nothing is sent elsewhere) or **not yet tested** (no query has used it since it was applied). Nothing is sent just to find out. Where a more specific route or exception, another entry for the same name, or a private network or VPN-declared domain decides some of an entry’s names, the row stays **Applied** and names them: that is the intended order, not a fault. **Waiting**: not confirmed yet, for example just after a change or a restart of the extension. **Limited** means a fault: a resolver that a route or exception uses is unavailable (missing from the configuration), so its names are refused, or the extension could not restore the saved routes as saved.")
+            Para("With **Let networks switch off iCloud Private Relay** on (under **Options**, while filtering is on), `mask.icloud.com` and `mask-h2.icloud.com` are answered “name not found” before any route or exception; the rest of `icloud.com` follows your routes. What applies now does not list these two names.")
             Para("Local filtering works with any resolver and alongside a VPN. Apps or browsers that use their own encrypted DNS bypass every filter on the Mac, and so does Safari while iCloud Private Relay is on without a VPN; see **Options** in Lists & rules and **VPN, Private Relay and DNS engine** below.")
             Para("The **Server-side** resolvers on Providers filter on the provider’s servers instead and work with either engine.")
         case .profiles:
@@ -131,9 +153,11 @@ struct HelpView: View {
                 "Press **Save**, then **Use** on the profile, then **Use** on Overview.",
             ])
             Para("DoQ, DoH3 and ODoH profiles run in the DNS proxy. Import and export profiles as a file with the buttons beside **New profile**. NextDNS needs your **Configuration ID**, entered in the Resolver panel on Overview.")
+            Para("A DNS stamp can say that its resolver keeps no logs, does not filter, or validates DNSSEC. Those are the statements of whoever published the stamp; DNS Resolver cannot check them.")
         case .vpn:
             Para("With the **Native** engine, a VPN that supplies its own DNS takes over and Overview shows **VPN is overriding**. Switch to the **DNS proxy** engine: it carries every lookup to your resolver, encrypted, alongside the VPN.")
-            Para("Internal domains that a VPN or office network announces to macOS (split DNS) are never sent to your public resolver. To resolve them, add a custom profile for the organisation’s encrypted resolver, then add the domain under **Settings → Private domains**. Without one, those names fail instead of leaking.")
+            Para("Internal domains that a VPN or office network announces to macOS (split DNS) are never sent to your public resolver. To resolve them, add a custom profile for the organisation’s encrypted resolver, then add the domain under **Settings → Domain routing** as a **Private network**. Without one, those names fail instead of leaking.")
+            Para("A route covers a **domain and its subdomains**, the **exact name only**, or **subdomains only**; the most specific route decides, except that a private network’s names always stay private. A **Private network** route is answered only by a custom profile, and rebinding protection still checks its answers unless you turn on **Accept private addresses in answers** for that route (most internal networks need it; routes from build 66 and earlier keep it on). An **Internet domain** route sends a domain to another encrypted resolver, or, with **Main resolver (no route)**, keeps names inside a broader route on your main resolver. A route’s resolver is checked before it is used; if it later becomes unavailable, its names are refused, never sent elsewhere. Routes need the DNS proxy engine.")
             Para("Some VPN servers and modes (for example multi-hop, rotating addresses or stealth modes) slow down or drop DNS over TLS on port 853. If DoT does not connect, choose DoH, DoH3 or DoQ for the same provider. The app keeps the previous resolver when a new one does not answer, and never falls back to unencrypted DNS.")
         case .compatibility:
             Para("How well lookups are filtered with each combination, as tested on a Mac with a VPN that carries all traffic.")
@@ -155,12 +179,20 @@ struct HelpView: View {
                 "With Local filtering on, **Filtering** counts allowed and blocked lookups.",
             ])
             Para("**Degraded** means that, of at least 20 lookups in the last minute, one in five or more failed to reach the resolver, or half or more were refused or failed by the resolver itself. It clears by itself once fewer than one in ten fail (one in four for the resolver’s own refusals), for example within a minute after a VPN connects.")
+            Para("**DNSSEC** is checked by your resolver, not on this Mac: DNS Resolver passes on the resolver’s result and does not validate signatures itself.")
+            Para("With the **DNS proxy**, ordinary encrypted lookups are padded so their size says less about the name, and an app’s Client Subnet (part of its network address) and DNS cookie are removed before the lookup leaves the Mac. Your resolver still sees every name you look up and when; this does not make lookups anonymous or hide them from it.")
         case .restore:
             Steps([
                 "Press **Restore system DNS** on Overview, or in the menu bar, or choose **System Default** on Providers.",
                 "Confirm with **Restore system DNS**.",
             ])
             Para("This removes DNS Resolver’s configuration and stops the DNS proxy. Your Mac then uses the DNS from your network or VPN again, which may be unencrypted. Encrypted-only protection and local filtering stop until you press **Use** again.")
+            Para("**Installing an earlier version** (build 66 or older): your routes and exceptions stay saved and apply again when you update. Until then, that version leaves some of them out:")
+            Bullets([
+                "**Routes:** private networks for a whole domain keep their resolver. Routes for internet domains, and private routes for one name only or only its subdomains, are not applied: their names go to your main resolver, or are refused when a VPN declares the domain private.",
+                "**Rebinding protection** no longer checks answers from private networks, even where you turned it on.",
+                "**Exceptions:** only exceptions that let a whole domain past your filters for a set time are kept (up to 32). Exceptions set to **Until removed**, for one name only or only its subdomains, or that use another resolver are not applied: those names are filtered again and go to your main resolver.",
+            ])
         case .troubleshooting:
             Bullets([
                 "**Approval needed** with the DNS proxy engine: press **Open System Settings**. Allow the extension in **General → Login Items & Extensions**, then press **Use** again.",
@@ -176,6 +208,16 @@ struct HelpView: View {
                 "**Lists not downloaded** or a list shows an error: press **Update filter lists now** on Filtering, or check that list in **Lists & rules…**.",
                 "**Still stuck**: **Diagnostics → Activity log → Copy sanitized log** gives a log without the names you looked up.",
             ])
+        case .acknowledgements:
+            Para("DNS Resolver © 2026 Reddy Apps. All rights reserved. Your use of it is covered by the licence that comes with the app.")
+            Button("Show licence") { showBundled("LICENSE", nil) }
+                .accessibilityIdentifier("help.acknowledgements.licence")
+            Para("It is built with **SwiftNIO**, **SwiftNIO HTTP/2** and **SwiftNIO Transport Services** (Apache License 2.0), **Swift Atomics** and **Swift Collections** (Apache License 2.0 with the Runtime Library Exception), and **llhttp** (MIT), which SwiftNIO includes. Their licences and notices are in the third-party notices.")
+            Button("Show third-party notices") { showBundled("THIRD_PARTY_NOTICES", "md") }
+                .accessibilityIdentifier("help.acknowledgements.notices")
+            Para("It includes a copy of the **Public Suffix List** (publicsuffix.org), retrieved on 16 December 2026 (upstream version 2026-12-13_18-26-49_UTC), which it uses to refuse exceptions that would cover a whole public suffix. The list is licensed under the Mozilla Public License 2.0; its source is available at publicsuffix.org/list/public_suffix_list.dat. The copy in DNS Resolver differs only in having its comment lines removed; that copy, uncompressed, is public_suffix_list.dat in the app’s Resources folder. The list is never downloaded or updated by the app; new copies arrive with app updates.")
+            Button("Show Mozilla Public License 2.0") { showLicence() }
+                .accessibilityIdentifier("help.acknowledgements.mpl")
         }
     }
 }

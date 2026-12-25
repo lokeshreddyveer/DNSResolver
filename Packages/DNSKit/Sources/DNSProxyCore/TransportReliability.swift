@@ -616,7 +616,14 @@ enum SendPermit {
 /// P3-08: the time one lookup has left, end to end (the pipeline's 7 s deadline), visible to the transport it calls. Set only by
 /// the pipeline around the upstream exchange; nil for calls outside a lookup (verification, benchmarks), which keep their own bounds.
 enum QueryBudget {
-    @TaskLocal static var deadline: ContinuousClock.Instant?
+    /// The lookup's deadline and, for an exchange the pipeline counts, where the transport notes what it removes from the reply (Phase 6:
+    /// the EDE codes of an OPT record it added itself). One binding per exchange, as before; the notes ride in the same value.
+    struct Context: Sendable {
+        let deadline: ContinuousClock.Instant
+        let notes: ExchangeNotes?
+    }
+    @TaskLocal static var context: Context?
+    static var deadline: ContinuousClock.Instant? { context?.deadline }
 }
 
 /// P3-08: how long one connection attempt to a resolver may take, adapted to its route and always inside the lookup's deadline.

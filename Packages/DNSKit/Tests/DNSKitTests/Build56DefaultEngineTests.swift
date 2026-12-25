@@ -5,7 +5,7 @@ import Testing
 /// Build 56: a new install starts on the DNS proxy engine; saved selections keep the engine they were saved with.
 @Suite struct DefaultEngineTests {
     private func store() -> (SelectionStore, UserDefaults) {
-        let d = UserDefaults(suiteName: "DefaultEngineTests.\(UUID().uuidString)")!
+        let d = UserDefaults(suiteName: TestPreferences.name("default-engine"))!
         return (SelectionStore(defaults: d), d)
     }
 

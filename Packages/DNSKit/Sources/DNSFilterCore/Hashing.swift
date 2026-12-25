@@ -80,11 +80,13 @@ public enum DomainHash {
 
     /// Calls `body(hash, start)` for every label-aligned suffix `name[start...]`, shortest first ("org", "example.org", ...).
     /// `start == 0` is the whole name. The hash is only an index; callers must verify the bytes (collision safety).
+    /// `limit`: longer names are not walked at all. The filter keeps 253 (a name in canonical form); Phase 4 routing passes a larger
+    /// one, because an escaped name can be longer in text form and must still be routed by its suffixes.
     @inline(__always)
-    static func forEachSuffix(_ name: [UInt8], key: HashKey, degenerate: Bool = false, _ body: (UInt64, Int) -> Bool) {
+    public static func forEachSuffix(_ name: [UInt8], key: HashKey, degenerate: Bool = false, limit: Int = 253, _ body: (UInt64, Int) -> Bool) {
         let n = name.count
-        guard n > 0, n <= 253 else { return }
-        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 256) { buf in
+        guard n > 0, n <= limit else { return }
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: max(256, n)) { buf in
             for k in 0..<n { buf[k] = name[n - 1 - k] }
             let r = UnsafeBufferPointer(start: buf.baseAddress, count: n)
             var st = State(key)

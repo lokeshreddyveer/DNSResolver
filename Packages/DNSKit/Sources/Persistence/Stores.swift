@@ -93,19 +93,28 @@ public final class ProfileStore: @unchecked Sendable {
 
     public func load() -> [DNSProfile] {
         guard let data = defaults.data(forKey: key) else { return [] }
+        let (profiles, format) = Self.decode(data)
+        switch format {
+        case .current: break
+        case .lossy: defaults.set(data, forKey: key + ".unreadable-backup")         // keep the original before the next save rewrites it
+        case .legacy: save(profiles)                                              // version 0 stored a bare array; migrate it
+        case .unreadable: defaults.set(data, forKey: key + ".unreadable-backup")    // nothing could be read: keep the bytes before a save replaces them
+        }
+        return profiles
+    }
+
+    /// The profiles stored bytes hold, read without writing anywhere: for a read-only look at another domain's copy (the live
+    /// routing tests read the app's saved custom profile this way, with no copy in any shared or persistent domain).
+    public static func profiles(in data: Data) -> [DNSProfile] { decode(data).profiles }
+
+    enum Format { case current, lossy, legacy, unreadable }
+    /// Every format this build reads: the current one, the current one with entries this build cannot read, and version 0's bare array.
+    static func decode(_ data: Data) -> (profiles: [DNSProfile], format: Format) {
         let dec = JSONDecoder()
-        if let s = try? dec.decode(Stored.self, from: data) { return s.profiles }
-        if let s = try? dec.decode(Lossy.self, from: data) {
-            defaults.set(data, forKey: key + ".unreadable-backup")   // keep the original before the next save rewrites it
-            return s.profiles
-        }
-        // Version 0 stored a bare array; migrate it.
-        if let legacy = try? dec.decode([DNSProfile].self, from: data) {
-            save(legacy)
-            return legacy
-        }
-        defaults.set(data, forKey: key + ".unreadable-backup")      // nothing could be read: keep the bytes before a save replaces them
-        return []
+        if let s = try? dec.decode(Stored.self, from: data) { return (s.profiles, .current) }
+        if let s = try? dec.decode(Lossy.self, from: data) { return (s.profiles, .lossy) }
+        if let legacy = try? dec.decode([DNSProfile].self, from: data) { return (legacy, .legacy) }
+        return ([], .unreadable)
     }
 
     public func save(_ profiles: [DNSProfile]) {

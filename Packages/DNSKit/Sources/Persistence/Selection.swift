@@ -70,8 +70,9 @@ public final class FilterSettingsStore: @unchecked Sendable {
         defaults.set(data, forKey: key + ".unreadable-backup")      // keep the original before the next save replaces it
         return FilterSettings()
     }
+    /// Unchanged settings are not written again (Phase 7 Batch 7D).
     public func save(_ s: FilterSettings) {
-        if let d = try? JSONEncoder().encode(s) { defaults.set(d, forKey: key) }
+        if let d = try? JSONEncoder.sorted.encode(s), defaults.data(forKey: key) != d { defaults.set(d, forKey: key) }
     }
 }
 

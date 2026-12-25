@@ -84,6 +84,17 @@ struct ProvidersView: View {
                 }
                 Text(e.variant.summary).font(.system(size: 12)).foregroundStyle(.white.opacity(0.6)).lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                if let f = p.facts {
+                    // Where it answers from, and whether it is experimental; the operator's country and the rest are in Details.
+                    HStack(spacing: 8) {
+                        Label(f.place(for: e.variant), systemImage: f.reach == .global ? "globe" : "mappin.and.ellipse")
+                            .font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.7)).lineLimit(1)
+                        if f.maturity == .experimental {
+                            Text("Experimental").font(.system(size: 10, weight: .semibold)).foregroundStyle(Tone.warn.color)
+                                .help("Run in testing or with announced reductions: it may change or stop without notice.")
+                        }
+                    }
+                }
                 if e.variant.isFiltering {
                     FlowChips(items: e.variant.filters.map { ($0.title, $0.symbol) }, tint: Tone.good.color)
                 }
@@ -107,7 +118,7 @@ struct ProvidersView: View {
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(e.name). \(e.variant.summary)")
+        .accessibilityLabel("\(e.spokenName). \(e.variant.summary)" + (p.facts.map { " " + $0.accessibilitySummary(for: e.variant) } ?? ""))
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
         .accessibilityIdentifier(single ? "provider.\(p.id)" : "provider.\(p.id).\(e.variant.id)")
     }

@@ -13,4 +13,17 @@
 set -euo pipefail
 cd "$(dirname "$0")/../Packages/DNSKit"
 export SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH="${SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH:-$(sysctl -n hw.activecpu)}"
-exec swift test "$@"
+# Test preference domains (`TestPreferences.name`: dnsresolver.tests.<tag>-p<pid>-<UUID>) are written out by cfprefsd as empty files
+# only after the test process exits, seconds later (about 8 s measured). A file is removed only when its name has exactly that form
+# and the process it names is no longer running, so a test run going on at the same time keeps its own; never the app's own domain or
+# anything else in ~/Library/Preferences. Swept before the run (what earlier runs left), after it, and once more a minute later in
+# the background.
+sweep='setopt null_glob; for f in ~/Library/Preferences/dnsresolver.tests.*.plist; do
+  [[ ${f:t} =~ "^dnsresolver\.tests\.([a-z0-9-]+-)?p([0-9]+)-[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\.plist$" ]] || continue
+  ps -p $match[2] >/dev/null 2>&1 || rm -f -- "$f"; done'
+zsh -fc "$sweep"
+result=0
+swift test "$@" || result=$?
+zsh -fc "$sweep"
+nohup zsh -fc "sleep 60; $sweep" >/dev/null 2>&1 &!
+exit $result

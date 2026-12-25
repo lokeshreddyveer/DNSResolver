@@ -1,4 +1,5 @@
 import DNSCore
+import DNSFilterCore
 import Foundation
 #if os(macOS)
 import SystemConfiguration
@@ -115,20 +116,42 @@ public enum PrivateDomains {
 
 /// The routing decision for one query name.
 enum PrivateRoute: Sendable {
-    case forward(any DNSUpstream, domain: String)   // a configured encrypted forwarder for this private domain
+    case forward(RouteForward)          // an encrypted resolver chosen for this domain (a private network, or a public route)
     case local(zone: String)            // a locally served zone (RFC 6303) or localhost (RFC 6761): answered here
     case privateWithoutForwarder        // a discovered private domain with no encrypted forwarder: fails visibly, never leaks
-    case publicResolver
+    case unavailable(domain: String, privateNetwork: Bool)      // a route whose resolver is missing: fails visibly, no fallback
+    case publicResolver                 // the main resolver (also a public carve-out)
+
+    /// The route's identity in the cache, coalescing and failure keys: 0 is the main resolver.
+    var cacheRoute: UInt64 { if case .forward(let f) = self { f.id } else { 0 } }
+    /// True when the answer comes from a resolver other than the main one: it says nothing about the main resolver's health.
+    var isAlternate: Bool { if case .forward = self { true } else { false } }
+    /// The answer is held to the public-answer checks (rebinding protection when on, the alias-into-private refusal) unless the route
+    /// explicitly accepts private addresses (rebinding) or is a private network (aliases).
+    var publicAnswer: Bool { if case .forward(let f) = self { !f.allowsPrivateAddresses } else { true } }
+    var checksAliases: Bool { if case .forward(let f) = self { !f.privateNetwork } else { true } }
+    /// Private, local or VPN-declared: never answered with public data.
+    var isPrivate: Bool {
+        switch self {
+        case .forward(let f): f.privateNetwork
+        case .local, .privateWithoutForwarder: true
+        case .unavailable(_, let p): p
+        case .publicResolver: false
+        }
+    }
 }
 
-/// Discovered private domains and configured forwarders, swapped as a whole.
+/// Discovered private domains (a VPN's or network's split-DNS domains), swapped as a whole. Routes live in `CompiledRoutes`.
 struct PrivateDomainPolicy: Sendable {
     var discovered: [String] = []
     /// Domains the system stopped declaring a moment ago (a VPN disconnecting, reconnecting or switching servers). They stay private
     /// for `holdDown`, so a query in the gap before the VPN declares them again cannot reach the public resolver.
     var recentlyGone: [String: ContinuousClock.Instant] = [:]
     static let holdDown: Duration = .seconds(120)
-    var forwarders: [(domain: String, upstream: any DNSUpstream, name: String)] = []
+    /// Both lists, indexed for queries: nil for a domain declared now, its hold-down deadline for one that just went.
+    private(set) var index = SuffixIndex<ContinuousClock.Instant?>()
+    /// Test seam: index with colliding hashes (see `SuffixIndex.degenerate`).
+    var degenerate = false
 
     /// Replaces the declared domains, keeping the ones that just disappeared for the hold-down.
     mutating func setDiscovered(_ next: [String], now: ContinuousClock.Instant = .now) {
@@ -136,21 +159,17 @@ struct PrivateDomainPolicy: Sendable {
         for d in next { recentlyGone[d] = nil }
         recentlyGone = recentlyGone.filter { $0.value > now }
         discovered = next
+        var i = SuffixIndex<ContinuousClock.Instant?>(degenerate: degenerate)
+        for d in discovered { i.insert(Self.bytes(d), nil) }
+        for (d, until) in recentlyGone { i.insert(Self.bytes(d), until) }
+        index = i
     }
+    static func bytes(_ d: String) -> [UInt8] { DomainHash.normalize(d) ?? Array(d.lowercased().utf8) }
     func privateDomains(now: ContinuousClock.Instant = .now) -> [String] { discovered + recentlyGone.filter { $0.value > now }.map(\.key) }
 
+    /// The route for `name` with no domain routes configured (discovered domains, local zones and localhost only).
     func route(_ name: String, now: ContinuousClock.Instant = .now) -> PrivateRoute {
-        // localhost is answered here whatever is configured (RFC 6761 §6.3: loopback, never a lookup).
-        if PrivateDomains.isLocalhost(name) { return .local(zone: "localhost") }
-        // A forwarder the owner configured takes precedence over a locally served zone (for example a LAN's reverse zone).
-        if let d = PrivateDomains.longestMatch(name, in: forwarders.map(\.domain)), let f = forwarders.first(where: { $0.domain == d }) { return .forward(f.upstream, domain: d) }
-        if let z = PrivateDomains.localZone(name) { return .local(zone: z) }
-        if PrivateDomains.longestMatch(name, in: privateDomains(now: now)) != nil { return .privateWithoutForwarder }
-        return .publicResolver
+        RouteResolver.route(Array(name.utf8), routes: .empty, discovered: index, now: now)
     }
-    /// True for a name that must never be answered with public data (special-use, declared or recently declared, or forwarded).
-    func isPrivate(_ name: String, now: ContinuousClock.Instant = .now) -> Bool {
-        if case .publicResolver = route(name, now: now) { return false }
-        return true
-    }
+    func isPrivate(_ name: String, now: ContinuousClock.Instant = .now) -> Bool { route(name, now: now).isPrivate }
 }

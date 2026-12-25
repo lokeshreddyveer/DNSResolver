@@ -110,7 +110,10 @@ import Testing
         var ids = Set(variants.map(\.identity)); ids.insert(b.identity)
         #expect(ids.count == variants.count + 1, "every routing field must change the identity")
         #expect(b.identity.count == 64)
-        #expect(b.logIdentity == String(b.identity.prefix(8)))
+        // Keyed per run (7F): stable within the process, eight hex characters, and not a prefix anyone can recompute from a guess.
+        #expect(b.logIdentity.count == 8 && b.logIdentity.allSatisfy(\.isHexDigit))
+        #expect(b.logIdentity == base(.https).logIdentity)
+        #expect(b.logIdentity != String(b.identity.prefix(8)))
         #expect(b.identity == base(.https).identity)
     }
 

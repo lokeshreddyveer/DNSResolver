@@ -34,6 +34,12 @@ struct VerificationRow: Identifiable {
     let title: String
     let detail: String
     let status: Status
+    /// Phase 6 Batch E: the line for the diagnostic report, in fixed words. Rows whose detail names a profile, an address, an interface
+    /// or an error give one; the others are fixed text already.
+    let report: String
+    init(title: String, detail: String, status: Status, report: String? = nil) {
+        self.title = title; self.detail = detail; self.status = status; self.report = report ?? detail
+    }
 }
 
 struct LatencyOutcome: Equatable {
@@ -71,12 +77,63 @@ final class AppModel {
 
     var state: DNSState = .systemDefault
     var customProfiles: [DNSProfile]
-    /// Split DNS without plaintext: a private domain and the custom encrypted profile that answers it. Kept here so the list can be
-    /// shown and edited; the extension holds its own verified copy so it works after a reboot without the app.
-    struct StoredForwarder: Codable, Equatable, Identifiable { var domain: String; var profileID: String; var id: String { domain } }
-    private(set) var forwarders: [StoredForwarder] = (appDefaults.data(forKey: "privateDomainForwarders")).flatMap { try? JSONDecoder().decode([StoredForwarder].self, from: $0) } ?? []
-    private(set) var forwarderMessage: String?
-    private(set) var forwarderBusy = false
+    /// Phase 4: the domain routes (one source of truth; it verifies, publishes and saves every change). Observable itself.
+    @ObservationIgnored private(set) var routeEditor: RouteEditor!
+    var forwarderMessage: String? { routeEditor.message }
+    var forwarderBusy: Bool { routeEditor.busy }
+    /// Profiles whose edited settings are not in use yet (not verified); their domains keep the settings verified earlier.
+    var unverifiedRouteProfiles: [String] { routeEditor.pendingProfiles }
+    /// The private domains and exceptions that would be refused if this profile were deleted.
+    func routedDomains(using profileID: String) -> [String] {
+        routeEditor.routes(using: profileID).map(\.domain) + routeEditor.exceptions(using: profileID).map(\.domain)
+    }
+
+    // MARK: Exceptions (Phase 4 Batch B)
+
+    var exceptions: [DomainException] { routeEditor.exceptions }
+    var refusedExceptions: [String: String] { routeEditor.refusedExceptions }
+    var exceptionMessage: String? { routeEditor.exceptionMessage }
+    func addException(domain: String, match: DomainRoute.Match, kind: DomainException.Kind, target: String?, duration: TimeInterval?) async {
+        await routeEditor.addException(domain: domain, match: match, kind: kind, target: target, duration: duration)
+        await refreshProxyReport()                           // one report binds the change to the running extension (D-A01)
+    }
+    func removeException(id: String) async { await routeEditor.removeException(id: id); await refreshProxyReport() }
+
+    /// D2: an exception or route may use a custom profile (its id) or a catalogue resolver ("catalog:" and the catalogue profile id,
+    /// provider.variant.transport). Only resolvers at fixed addresses that need no account identifier are offered.
+    static let catalogTargetPrefix = "catalog:"
+    /// The resolvers an exception can send its domain to, by key, with the name shown for each.
+    var exceptionTargets: [(key: String, name: String)] {
+        let custom = customProfiles.compactMap { p -> (String, String)? in
+            guard let c = DNSProxyConfiguration(profile: p), c.validationIssue == nil else { return nil }
+            return (p.id, p.name)
+        }
+        var catalog: [(String, String)] = []
+        for p in ProviderCatalog.all where !p.requiresConfigurationID {
+            for v in p.variants {
+                for t in [DNSTransport.https, .tls] where v.supportedTransports.contains(t) {
+                    guard let prof = ProviderCatalog.profile(provider: p, variant: v, transport: t, configurationID: ""),
+                          let c = DNSProxyConfiguration(profile: prof), c.validationIssue == nil else { continue }
+                    catalog.append((Self.catalogTargetPrefix + prof.id, prof.name))
+                }
+            }
+        }
+        return custom + catalog
+    }
+    /// The resolver settings a route or exception key stands for now (nil: gone, or not an encrypted resolver at fixed addresses).
+    func routeResolver(_ key: String) -> DNSProxyConfiguration? {
+        if key.hasPrefix(Self.catalogTargetPrefix) {
+            let parts = key.dropFirst(Self.catalogTargetPrefix.count).split(separator: ".").map(String.init)
+            guard parts.count == 3, let p = ProviderCatalog.provider(id: parts[0]), !p.requiresConfigurationID,
+                  let v = p.variants.first(where: { $0.id == parts[1] }), let t = DNSTransport(rawValue: parts[2]),
+                  let prof = ProviderCatalog.profile(provider: p, variant: v, transport: t, configurationID: ""),
+                  let c = DNSProxyConfiguration(profile: prof), c.validationIssue == nil else { return nil }
+            return c
+        }
+        guard let prof = customProfiles.first(where: { $0.id == key }), let c = DNSProxyConfiguration(profile: prof), c.validationIssue == nil else { return nil }
+        return c
+    }
+    func targetName(_ key: String) -> String { routeResolver(key)?.displayName ?? "a resolver that is no longer available" }
     var selection: SelectionState { didSet { selectionStore.save(selection) } }
     var protocolSettings: ProtocolSettings { didSet { protocolStore.save(protocolSettings) } }
     var section: Section = .overview
@@ -107,6 +164,8 @@ final class AppModel {
     var benchmark: [BenchmarkResult] = []
     var isBenchmarking = false
     var verification: [VerificationRow] = []
+    /// When the connection check last ran (Batch E's report says so; the report never runs it).
+    var verificationRunAt: Date?
     var path: PathSnapshot?
     var services: [NetworkServiceDNS] = []
 
@@ -120,6 +179,10 @@ final class AppModel {
     /// What the extension itself reports (nil until it answers). Everything shown as "verified" comes from here.
     var proxyReport: ProxyStatusReport?
     var proxyLinkIssue: ProxyLinkIssue?
+    /// Phase 6 Batch D: when the running query inspection ends (from the status report, or from the inspection screen itself); nil when
+    /// none runs. Drives the indicator on the Diagnostics tab.
+    var inspectionEndsAt: ContinuousClock.Instant?
+    var inspectionRecording: Bool { inspectionEndsAt.map { $0 > .now } ?? false }
     /// Set when a resolver change could not reach the running proxy; the user decides whether to restart it.
     var proxyRepairOffered = false
     /// When the control channel first failed in the current run of failures (nil while it answers). Status is retried every few
@@ -170,6 +233,22 @@ final class AppModel {
         return StatusPresentation(state)
     }
 
+    /// Phase 7 Batch 7B: what the menu-bar icon shows, and the tone behind the window: stored copies of `presentation`, each changed
+    /// only when its own value changes. A status report whose counters moved no longer redraws the menu-bar item or the whole window;
+    /// a change of icon, title or tone still shows at once.
+    struct MenuBarStatus: Equatable { var symbol: String; var title: String }
+    private(set) var menuBarStatus = MenuBarStatus(symbol: "questionmark.circle", title: "")
+    private(set) var statusTone: Tone = .neutral
+    /// Recomputes both from `presentation`, stores what changed, and observes `presentation`'s inputs again (an event, never a timer).
+    private func trackStatusShown() {
+        let p = withObservationTracking { presentation } onChange: { [weak self] in
+            Task { @MainActor [weak self] in self?.trackStatusShown() }
+        }
+        let m = MenuBarStatus(symbol: p.symbol, title: p.title)
+        if menuBarStatus != m { menuBarStatus = m }
+        if statusTone != p.tone { statusTone = p.tone }
+    }
+
     /// DoQ, DoH3, DNSCrypt and ODoH can only run in the DNS proxy engine.
     var advancedProtocolsAvailable: Bool { proxyAvailable || isSimulated }
     /// The engine that will actually carry the selected resolver: the chosen one, or the proxy when the protocol demands it.
@@ -218,29 +297,27 @@ final class AppModel {
     init() {
         let platform: DNSPlatform
         let store: AppliedStateStore
+        // Test builds (any identity but the shipped one, Debug or Release) and unsigned development builds use a simulation: nothing
+        // touches real DNS or the extension.
         #if DEBUG
-        // Unsigned development builds (and UI tests) use a simulation: nothing touches real DNS.
-        let usesMock = ProcessInfo.processInfo.environment["DNSRESOLVER_MOCK"] == "1" || !NEDNSPlatform.hasEntitlement
+        let usesMock = ProcessInfo.processInfo.environment["DNSRESOLVER_MOCK"] == "1" || !NEDNSPlatform.hasEntitlement || !AppIdentity.isProductionBuild
+        #else
+        let usesMock = !AppIdentity.isProductionBuild
+        #endif
         platform = usesMock ? MockDNSPlatform() : NEDNSPlatform()
         store = usesMock ? InMemoryAppliedStateStore() : UserDefaultsAppliedStateStore(defaults: appDefaults)
+        #if DEBUG
         // Test hook: the simulation behaves like macOS, where new native settings stay off until the user enables them.
         if ProcessInfo.processInfo.environment["DNSRESOLVER_MOCK_APPROVAL"] == "1", let mock = platform as? MockDNSPlatform {
             Task { await mock.configure(requiresApproval: true) }
         }
-        #else
-        platform = NEDNSPlatform()
-        store = UserDefaultsAppliedStateStore(defaults: appDefaults)
         #endif
         self.platform = platform
         self.appliedStore = store
         self.isSimulated = platform.isSimulated
         let proxyEngine: DNSProxyPlatform?
         let proxyRecords: ProxyRecordStore
-        #if DEBUG
         let simulated = platform.isSimulated
-        #else
-        let simulated = false
-        #endif
         if simulated { proxyEngine = MockDNSProxyPlatform(); proxyRecords = InMemoryProxyRecordStore(); proxyPlatform = nil }
         else { let p = MacOSDNSProxyPlatform(); proxyEngine = p; proxyRecords = UserDefaultsProxyRecordStore(defaults: appDefaults); proxyPlatform = p }
         self.coordinator = DNSCoordinator(platform: platform, store: store, proxy: proxyEngine, proxyStore: proxyRecords)
@@ -256,6 +333,28 @@ final class AppModel {
         normalizeSelection()
         // Lives with the app (not a window) so the menu bar item stays current after the window closes.
         filter.proxyActive = { [weak self] in self?.proxyActive ?? false }
+        routeEditor = RouteEditor(store: RouteStore(defaults: appDefaults), services: RouteEditor.Services(
+            verify: { [weak self] r in
+                guard let p = self?.proxyPlatform else { return .failure(.notRegistered) }
+                return await p.verifyRoute(r)
+            },
+            publish: RouteEditor.Services.publication(of: self) { await $0.filter.pushRuntime() },     // P4-L01: an acknowledgement (nil) stays one
+            fetchRouting: { [weak self] in
+                guard let p = self?.proxyPlatform, case .success(let r) = await p.fetchRouting() else { return nil }
+                return r
+            },
+            proxyActive: { [weak self] in self?.proxyActive ?? false },
+            resolver: { [weak self] key in self?.routeResolver(key) },
+            writeLegacyExceptions: { [weak self] list in self?.filter.mirrorLegacyExceptions(list) },
+            // P4-A03: changes keep or drop exceptions by the ends the running extension reports, as the list and the card show them.
+            terms: { [weak self] in self?.proxyActive == true ? self?.proxyReport?.exceptionTerms : nil }),
+            isCustomProfile: { [weak self] key in self?.customProfiles.contains { $0.id == key } ?? false },
+            legacyExceptions: filter.settings.temporaryExceptions)
+        filter.routing = { [weak self] in self?.routeEditor.routingForPublication }
+        filter.previewExceptions = { [weak self] in
+            guard let e = self?.routeEditor else { return nil }
+            return e.exceptions.filter { e.refusedExceptions[$0.id] == nil }
+        }
         filter.listResolver = { [weak self] in self?.listResolver }
         filter.downloadMayContinue = { [weak self] c in self?.listDownloadMayContinue(c) ?? false }
         filter.extensionPolicyVersion = { [weak self] in
@@ -268,15 +367,117 @@ final class AppModel {
         }
         filter.startAutomaticUpdates()
         watchExtension()
+        trackStatusShown()
         Task { [weak self] in await self?.start() }
     }
 
+    /// Stops a capture this app did not start: one request, never repeated while it is on its way.
+    @ObservationIgnored private var stoppingUnowned = false
+    private func stopUnownedCapture() {
+        guard !stoppingUnowned else { return }
+        stoppingUnowned = true
+        Task { [weak self] in
+            _ = await ProxyControlClient().inspection(.init(command: .stop))
+            self?.stoppingUnowned = false
+        }
+    }
+
     func start() async {
+        InspectionLease.shared.onLost = { [weak self] in self?.inspectionEndsAt = nil }
         await coordinator.startObserving()
         await coordinator.refresh()
         Task { [weak self] in await self?.reconcileExtension() }
         let stream = await coordinator.states()
-        for await s in stream { state = s }
+        for await s in stream {
+            state = s
+            if !proxyActive { endExtensionWatch() }
+            settleUntilDone()
+        }
+    }
+
+    // MARK: Phase 7 Batch 7B: what must finish whether or not a window is showing
+
+    /// Screens read the status report only while someone can see them. What must still happen with no visible window (the launch
+    /// reconciliation of the filter and routes, a proxy waiting for its resolver) is done here, and only until it is done: the rule is
+    /// `StatusSettling`. Each pass is the same verified refresh the Overview screen made every 5 s in Build 79, spaced from the latest
+    /// verifying request of any origin so a screen's own refresh is never repeated; it is never a standing timer.
+    @ObservationIgnored private var settleTask: Task<Void, Never>?
+    @ObservationIgnored private var lastReportRequest: ContinuousClock.Instant?
+    private var settlingPending: Bool {
+        StatusSettling.pending(.init(proxyCarriesDNS: proxyPlatform != nil && proxyActive, simulated: isSimulated,
+                                     answered: proxyReport != nil, awaitingConfiguration: proxyReport?.awaitingConfiguration == true,
+                                     resolverChosen: proxyApplied != nil, failingClosed: proxyReport?.failClosedReason != nil,
+                                     filterReconciled: launchPolicyReconciled, routesReconciled: routeEditor.reconciled))
+    }
+    @ObservationIgnored private var settleGeneration: UInt64 = 0
+    /// `restart`: the extension process ended. A pass waiting out its spacing is dropped and the next one runs now, at the usual spacing.
+    private func settleUntilDone(restart: Bool = false) {
+        if restart { settleTask?.cancel(); settleTask = nil; lastReportRequest = nil }
+        guard settleTask == nil, settlingPending else { return }
+        settleGeneration &+= 1
+        let generation = settleGeneration
+        settleTask = Task { [weak self] in
+            var spacing = StatusSettling.spacing
+            while !Task.isCancelled {
+                guard let model = self, model.settlingPending else { break }
+                let wait = StatusSettling.wait(lastRequest: model.lastReportRequest, now: .now, spacing: spacing)
+                if wait > .zero { try? await Task.sleep(for: wait); continue }
+                await model.refreshProxyReport()
+                spacing = StatusSettling.spacing(after: spacing, answered: model.proxyReport != nil)
+            }
+            if let self, self.settleGeneration == generation { self.settleTask = nil }
+        }
+    }
+
+    // MARK: Phase 7 Batch 7B: learning that the extension process ended
+
+    /// One idle connection to the extension, opened after a report from a process not watched yet (`StatusSettling.shouldWatch`).
+    /// Nothing is sent on it after its hello; macOS reports its end when the extension exits, crashes or is replaced.
+    @ObservationIgnored private var extensionWatch: ExtensionWatch?
+    @ObservationIgnored private var watchOpening = false
+    @ObservationIgnored private var watchSerial: UInt64 = 0
+    @ObservationIgnored private var watchFailed: (process: Int32, at: ContinuousClock.Instant)?
+    /// The extension process of the latest report.
+    @ObservationIgnored private var lastReportedProcess: Int32?
+
+    private func watchExtensionProcess(_ pid: Int32) {
+        guard let p = proxyPlatform,
+              StatusSettling.shouldWatch(watched: extensionWatch?.processID, opening: watchOpening, reported: pid,
+                                         lastFailedProcess: watchFailed?.process, lastFailedAt: watchFailed?.at, now: .now) else { return }
+        extensionWatch?.end(); extensionWatch = nil
+        watchSerial &+= 1
+        let serial = watchSerial
+        watchOpening = true
+        let ended: @Sendable () -> Void = { [weak self] in Task { @MainActor in self?.extensionEnded(serial) } }
+        Task { [weak self] in
+            let w = await p.extensionWatch(onEnded: ended)
+            guard let self else { w?.end(); return }
+            if serial == self.watchSerial { self.watchOpening = false }
+            guard serial == self.watchSerial, self.proxyActive else { w?.end(); return }
+            if let w { self.extensionWatch = w; self.watchFailed = nil } else { self.watchFailed = (pid, .now) }
+        }
+    }
+
+    private func endExtensionWatch() {
+        guard extensionWatch != nil || watchOpening else { return }
+        watchSerial &+= 1; watchOpening = false
+        extensionWatch?.end(); extensionWatch = nil
+    }
+
+    private func extensionEnded(_ serial: UInt64) {
+        guard serial == watchSerial else { return }
+        extensionWatch = nil
+        guard proxyPlatform != nil, proxyActive else { return }
+        extensionRestarted()
+        settleUntilDone(restart: true)
+    }
+
+    /// The extension process ended, or a report came from another one. What is reconciled once per launch is reconciled again with
+    /// the new process, and a resolver it waits for (P5-15) is supplied at its first report rather than within the usual 20 s.
+    private func extensionRestarted() {
+        launchPolicyReconciled = false
+        routeEditor.extensionRestarted()
+        lastVerifyAttempt = .distantPast
     }
 
     // MARK: DNS proxy extension version
@@ -598,6 +799,9 @@ final class AppModel {
             }
         }
         guard let r = proxyReport else { return .unverified("Waiting for the DNS proxy to report.") }
+        // P5-15: a start with no saved resolver waits for the app, which applies the chosen one below; not a refused resolver.
+        if r.awaitingConfiguration == true { return .unverified(verifyFailure.map { "Applying your resolver to the DNS proxy did not succeed yet: \($0) Until it does, the proxy refuses every lookup (nothing is sent anywhere)." }
+                                                               ?? "Applying your resolver to the DNS proxy. Until then it refuses every lookup (nothing is sent anywhere).") }
         if let why = r.failClosedReason { return .degraded("The proxy has no supported resolver, so it refuses every lookup (nothing is sent anywhere). \(why)") }
         guard let a = r.applied else { return .unverified(verifyFailure ?? "The resolver has not been verified yet.") }
         if proxyRunsOtherResolver, let want = proxyApplied {
@@ -628,38 +832,61 @@ final class AppModel {
 
     /// The private domains the extension found in the system configuration (a VPN's or network's split-DNS domains).
     var discoveredPrivateDomains: [String] { proxyReport?.privateDomains?.discovered ?? [] }
-    /// Custom profiles that can answer a private domain: encrypted, at fixed addresses (the same rules as any resolver).
-    var forwarderCandidates: [DNSProfile] { customProfiles.filter { DNSProxyConfiguration(profile: $0) != nil } }
+
+    /// Phase 4 Batch D: what each part of the configuration does with the engine in use. In force only on the DNS proxy's word: it
+    /// carries DNS, reports filtering on, and confirmed exactly these routes and exceptions (crosswalk §18).
+    /// Batch D: the card's preview, compiled again only when the routing, the declared domains or the active exceptions change.
+    @ObservationIgnored private let previewCache = CapabilityMatrix.PreviewCache()
+    var capabilities: [CapabilityMatrix.Row] {
+        let report = proxyActive ? proxyReport : nil           // cleared when the extension cannot be asked
+        let declared = report?.privateDomains?.discovered ?? []
+        let preview = previewCache.entries(routeEditor.policy(), declaredPrivate: declared, clock: ExceptionClock.now(),
+                                           terms: report?.exceptionTerms)
+        let refused = routeEditor.exceptions.filter { routeEditor.refusedExceptions[$0.id] != nil }
+        return CapabilityMatrix.rows(.init(native: effectiveEngine == .native, proxyAvailable: proxyAvailable, proxyCarrying: proxyActive,
+                                           filteringOn: filter.settings.enabled, filteringConfirmed: report?.filteringEnabled,
+                                           routingConfirmed: routeEditor.acknowledgedByProxy, routingProblem: report?.routingNote,
+                                           privateConfirmed: report?.privateDomains != nil, declaredCount: declared.count,
+                                           preview: preview, refused: refused))
+    }
     func profileName(_ id: String) -> String { customProfiles.first { $0.id == id }?.name ?? "missing profile" }
 
-    func addForwarder(domain: String, profileID: String) async {
-        guard let d = PrivateDomains.normalize(domain) else { forwarderMessage = "“\(domain)” is not a domain name."; return }
-        var next = forwarders.filter { $0.domain != d }
-        next.append(StoredForwarder(domain: d, profileID: profileID))
-        await applyForwarders(next.sorted { $0.domain < $1.domain })
-    }
-    func removeForwarder(_ domain: String) async { await applyForwarders(forwarders.filter { $0.domain != domain }) }
 
-    /// Sends the whole list to the extension, which verifies every resolver over its own encrypted transport before using any of
-    /// them. The list here changes only when the extension accepted it.
-    private func applyForwarders(_ next: [StoredForwarder]) async {
-        guard let p = proxyPlatform, proxyActive else { forwarderMessage = "Private-domain resolvers need the DNS proxy engine to be on."; return }
-        var list: [ConditionalForwarder] = []
-        for f in next {
-            guard let prof = customProfiles.first(where: { $0.id == f.profileID }), let c = DNSProxyConfiguration(profile: prof) else {
-                forwarderMessage = "The profile for \(f.domain) is missing or not an encrypted resolver at fixed addresses."; return
-            }
-            list.append(ConditionalForwarder(domain: f.domain, resolver: c))
-        }
-        forwarderBusy = true; defer { forwarderBusy = false }
-        switch await p.setForwarders(list) {
-        case .failure(let e): forwarderMessage = "The DNS proxy did not accept the change: \(e.description). Nothing was changed."
-        case .success(let ack) where !ack.applied: forwarderMessage = ack.error ?? "Nothing was changed."
-        case .success:
-            forwarders = next; forwarderMessage = nil
-            appDefaults.set(try? JSONEncoder().encode(next), forKey: "privateDomainForwarders")
-        }
+    // MARK: Domain routing (P4-A02)
+
+    /// Every route, of every kind: private networks and public routes, each match, carve-outs to the main resolver.
+    var routes: [DomainRoute] { routeEditor.routes }
+    /// Where the Domain routing card is shown: wherever the DNS proxy can run, and in a DEBUG simulated run (UI tests), so its form
+    /// can be tested there; with no DNS proxy a route is refused with the reason, as on a Mac where the proxy is off.
+    var routingCardAvailable: Bool {
+        #if DEBUG
+        if isSimulated { return true }
+        #endif
+        return proxyAvailable
     }
+    /// Adds a route, or saves the one being edited (`replacing`).
+    /// P4-R07, P4-R10: another route for the same domain and match is replaced only when the person confirmed replacing exactly
+    /// that route (`confirmedReplacement`, as it was shown to them).
+    func saveRoute(_ route: DomainRoute, replacing old: DomainRoute?, confirmedReplacement: DomainRoute? = nil) async {
+        await routeEditor.save(route, replacing: old, confirmedReplacement: confirmedReplacement); await refreshProxyReport()
+    }
+    /// P4-R07: the other route that saving `route` would replace, asked before saving so the card can ask for confirmation.
+    func routeConflict(_ route: DomainRoute, replacing old: DomainRoute?) -> DomainRoute? { routeEditor.conflict(for: route, replacing: old) }
+    /// P4-R09: whether the routes and exceptions held here are the ones the running DNS proxy confirmed (configuration only).
+    var routingApplied: Bool { proxyActive && routeEditor.acknowledgedByProxy }
+    /// P4-R09: what queries showed of the resolver behind `key`, from the running DNS proxy's report only (no probe).
+    func routeReachability(_ key: String) -> RouteReachability {
+        RouteReachability((proxyActive ? proxyReport : nil)?.routeResolvers?[key], at: ExceptionClock.now())
+    }
+    func removeRoute(_ route: DomainRoute) async { await routeEditor.remove(route); await refreshProxyReport() }
+    /// The resolvers a route of `network` can use. A private network's names go only to a custom profile (the organisation's own
+    /// resolver): a public resolver cannot answer them and would only learn them. A public route can also use a catalogue resolver
+    /// (D2); its carve-out (no resolver) is offered by the editor itself.
+    func routeTargets(for network: DomainRoute.Network) -> [(key: String, name: String)] {
+        network == .privateNetwork ? exceptionTargets.filter { !$0.key.hasPrefix(Self.catalogTargetPrefix) } : exceptionTargets
+    }
+    /// Tries the edited settings of a profile its domains still answer with the earlier ones.
+    func verifyRouteProfile(_ id: String) async { await routeEditor.profileChanged(id); await refreshProxyReport() }
 
     // MARK: Migration, recovery advice, restore confirmation
 
@@ -668,6 +895,9 @@ final class AppModel {
     var detailsText: String {
         var l: [String] = []
         if let p = selectedProfile { l.append("Selected: \(p.name) · \(p.endpoint.transport.shortName)") }
+        if let p = selectedProvider, let v = selectedVariant, let f = p.facts {
+            for r in f.detailRows(for: v) { l.append("\(r.key): \(r.value)") }
+        }
         if let c = proxyApplied {
             l.append("Applied: \(c.displayName) · \(c.protocolName)")
             l.append("Host: \(c.serverName)"); l.append("Addresses: \(c.addresses.joined(separator: ", "))")
@@ -776,20 +1006,47 @@ final class AppModel {
     private var reportRequestSeq = 0
     private var reportPublishedSeq = 0
 
-    func refreshProxyReport() async {
-        guard let p = proxyPlatform, proxyActive else { proxyReport = nil; proxyLinkIssue = nil; return }
+    /// `verifying` false (Phase 6 Batch B, the Diagnostics screen's refresh): reads the report only, never starting the verification
+    /// lookup below, so looking at statistics sends no DNS traffic of its own.
+    func refreshProxyReport(verifying: Bool = true) async {
+        #if DEBUG
+        // UI-test hook (simulation only): fixture traffic reports for the Diagnostics Traffic card; never in a Release build.
+        if proxyPlatform == nil, proxyActive, let mode = ProcessInfo.processInfo.environment["DNSRESOLVER_MOCK_TRAFFIC"] {
+            publishSimulatedTraffic(mode); return
+        }
+        #endif
+        guard let p = proxyPlatform, proxyActive else {
+            endExtensionWatch()
+            proxyReport = nil; proxyLinkIssue = nil; inspectionEndsAt = nil
+            routeEditor.report(nil)                               // D-A01: nothing is confirmed without a running extension
+            return
+        }
+        // Phase 7 Batch 7B: whatever asked for this report, the work that must finish without a visible window continues from it.
+        defer { settleUntilDone() }
+        if verifying { lastReportRequest = .now }       // only a verifying refresh can do the settling work (P5-15)
         // Several refreshes can overlap (the timer, a switch finishing, a screen opening). Only a reply to the newest request that
         // has not been superseded may publish: a slow older one must never overwrite a newer state, and a reply that began before
         // the user's latest switch describes the previous resolver.
         reportRequestSeq += 1
         let seq = reportRequestSeq, switchEpoch = uiGeneration
+        let leaseEpoch = InspectionLease.shared.epoch
         let result = await p.statusReport()
         guard seq > reportPublishedSeq, switchEpoch == uiGeneration else { return }
         reportPublishedSeq = seq
         switch result {
         case .success(var r):
+            // Phase 7 Batch 7B: another extension process than in the previous report means a restart, whether or not the watch saw it.
+            if let last = lastReportedProcess, last != r.hello.processID { extensionRestarted() }
+            lastReportedProcess = r.hello.processID
+            // Phase 7 Batch 7G: the routes are compared with this extension's before its resolver is verified again. They do not
+            // depend on that resolver, and a verification that is slow or fails (up to its timeout) kept routes from before a
+            // restore or an interrupted change in force for that long.
+            var routesReconciling = false
+            if !routeEditor.reconciled, r.failClosedReason == nil { routesReconciling = true; Task { await routeEditor.reconcile() } }
             // Started from saved settings (launch, reboot, upgrade): nothing has been proven yet, so prove it, at most every 20 s.
-            if r.applied == nil, r.failClosedReason == nil, let want = proxyApplied, Date().timeIntervalSince(lastVerifyAttempt) > 20 {
+            // P5-15: a proxy waiting because no resolver is saved yet gets the one the user chose, through the same verified switch.
+            if verifying, r.applied == nil, r.failClosedReason == nil || r.awaitingConfiguration == true, let want = proxyApplied,
+               Date().timeIntervalSince(lastVerifyAttempt) > 20 {
                 lastVerifyAttempt = Date()
                 let outcome = await p.verifyCurrent(want)
                 var again: ProxyStatusReport?
@@ -804,8 +1061,23 @@ final class AppModel {
                 }
                 if let again { r = again }
             }
-            if r.applied != nil { verifyFailure = nil }
-            proxyReport = r; proxyLinkIssue = nil; linkIssueSince = nil
+            if r.applied != nil, verifyFailure != nil { verifyFailure = nil }
+            // Phase 6 Batch B: an unchanged report is not published again, so screens reading it are not redrawn for nothing.
+            if proxyReport != r { proxyReport = r }
+            var ends = r.inspection.map { ContinuousClock.now + .seconds($0.remainingSeconds) }
+            // Owner, 2026-12-19: a capture lasts only while this app holds its channel. One this app did not start (left by an earlier
+            // run whose end the DNS proxy missed) is stopped, never adopted; the channel of a capture that ended is closed.
+            let lease = InspectionLease.shared
+            switch InspectionOwnership.decide(reported: r.inspection?.session, held: lease.session,
+                                              settled: !lease.starting && lease.epoch == leaseEpoch) {
+            case .keep: break
+            case .closeChannel: lease.end()
+            case .stopUnowned: stopUnownedCapture(); ends = nil
+            case .stopUnownedAndCloseChannel: lease.end(); stopUnownedCapture(); ends = nil
+            }
+            if (ends == nil) != (inspectionEndsAt == nil) { inspectionEndsAt = ends } else if let ends { inspectionEndsAt = ends }
+            if proxyLinkIssue != nil { proxyLinkIssue = nil }
+            if linkIssueSince != nil { linkIssueSince = nil }
             if let b = replacementAwaitingVerification, proxyTruth?.isVerified == true {
                 replacementAwaitingVerification = nil
                 extensionStatus = .upToDate(build: b); extensionReport?.verifiedAfterReplacement = true
@@ -815,11 +1087,22 @@ final class AppModel {
                 launchPolicyReconciled = true
                 Task { await filter.engineActivated() }
             }
+            // Phase 4: once per launch with the DNS proxy in use, the routes are compared with the extension's (and republished if
+            // they differ: an interrupted change, an upgrade or a rollback in between). Here only when the first report could not
+            // start it: a proxy that was waiting for its resolver (P5-15) has one now.
+            if !routesReconciling, !routeEditor.reconciled, r.failClosedReason == nil { Task { await routeEditor.reconcile() } }
+            // D-A01: the routes count as confirmed only for this extension process and the policy it holds now.
+            // D-F1: the identity is recorded here, in the order reports are published, so a confirmation counts only for the newest
+            // one; the read that confirms it runs afterwards and always reads for whatever report is newest by then.
+            let identity = RouteEditor.ProxyIdentity(processID: r.hello.processID, policyVersion: r.policyVersion, settingsDigest: r.settingsDigest)
+            if routeEditor.report(identity) { Task { await routeEditor.confirm() } }
+            watchExtensionProcess(r.hello.processID)
             if let ev = r.events { DiagnosticLog.shared.merge(ev) }
             // The latch belongs to one resolver activation of one extension process: a switch or a restart starts clean.
             healthLatch.update(r)
             lifecycle.health(verified: proxyTruth?.isVerified == true, trouble: { if case .degraded(let w)? = proxyTruth { return w }; return nil }())
-        case .failure(let e): proxyReport = nil; proxyLinkIssue = e
+        case .failure(let e): proxyReport = nil; proxyLinkIssue = e; inspectionEndsAt = nil
+            routeEditor.report(nil)
             if linkIssueSince == nil { linkIssueSince = Date() }
             filter.extensionReported(rules: nil, filtering: false, version: nil)
         }
@@ -903,12 +1186,14 @@ final class AppModel {
     func runVerification() async {
         guard let desired = selectedProfile else { verification = []; return }
         var rows: [VerificationRow] = []
-        rows.append(.init(title: "Desired", detail: "\(desired.name) · \(desired.endpoint.transport.longName)", status: .info))
+        rows.append(.init(title: "Desired", detail: "\(desired.name) · \(desired.endpoint.transport.longName)", status: .info,
+                          report: "The selected resolver · \(desired.endpoint.transport.longName)"))
 
         let installed = proxyActive ? nil : try? await platform.load()
         if proxyActive {
             let same = proxyApplied?.profileID == desired.id
-            rows.append(.init(title: "Saved in macOS", detail: same ? "The DNS proxy carries this resolver" : "The DNS proxy carries a different resolver (\(proxyApplied?.displayName ?? "unknown"))", status: same ? .ok : .warn))
+            rows.append(.init(title: "Saved in macOS", detail: same ? "The DNS proxy carries this resolver" : "The DNS proxy carries a different resolver (\(proxyApplied?.displayName ?? "unknown"))", status: same ? .ok : .warn,
+                              report: same ? "The DNS proxy carries this resolver" : "The DNS proxy carries a different resolver"))
             rows.append(.init(title: "Enabled", detail: "DNS proxy is on", status: .ok))
         } else if let installed {
             let same = installed.endpoint == (try? DNSValidator.validate(desired.endpoint))
@@ -928,14 +1213,15 @@ final class AppModel {
             rows.append(.init(title: "Effective resolvers", detail: "Selection has no addresses to compare", status: .info))
         } else {
             let hit = !want.isDisjoint(with: eff)
-            rows.append(.init(title: "Effective resolvers", detail: hit ? "macOS lists this resolver" : "macOS does not list this resolver (\(eff.isEmpty ? "none" : eff.sorted().joined(separator: ", ")))", status: hit ? .ok : .warn))
+            rows.append(.init(title: "Effective resolvers", detail: hit ? "macOS lists this resolver" : "macOS does not list this resolver (\(eff.isEmpty ? "none" : eff.sorted().joined(separator: ", ")))", status: hit ? .ok : .warn,
+                              report: hit ? "macOS lists this resolver" : "macOS does not list this resolver"))
         }
 
         do {
             let ms = try await ResolverProbe().measure(desired.endpoint)
             rows.append(.init(title: "Resolver answers", detail: String(format: "Direct query answered in %.0f ms", ms), status: .ok))
         } catch {
-            rows.append(.init(title: "Resolver answers", detail: error.localizedDescription, status: .fail))
+            rows.append(.init(title: "Resolver answers", detail: error.localizedDescription, status: .fail, report: "The direct query failed (the error text is not included)"))
         }
 
         if let o = await platform.dnsOverride() {
@@ -945,7 +1231,8 @@ final class AppModel {
                 title: "VPN",
                 detail: same ? "A VPN (\(o.interface)) is connected and uses this resolver."
                     : "A VPN (\(o.interface)) is connected and answers DNS with its own servers (\(o.servers.prefix(2).joined(separator: ", "))). This resolver is not used until the VPN is disconnected or its custom DNS is turned off.",
-                status: same ? .ok : .warn))
+                status: same ? .ok : .warn,
+                report: same ? "A VPN is connected and uses this resolver." : "A VPN is connected and answers DNS with its own servers. This resolver is not used until the VPN is disconnected or its custom DNS is turned off."))
         }
         rows.append(.init(
             title: "System-wide use",
@@ -955,6 +1242,7 @@ final class AppModel {
             rows.append(.init(title: "Encrypted transport", detail: "The direct query used \(desired.endpoint.transport.shortName), but macOS’s own traffic can’t be inspected from inside the app.", status: .info))
         }
         verification = rows
+        verificationRunAt = Date()
         path = await PathProbe.current()
         services = SystemConfigurationReader.services()
     }
@@ -965,11 +1253,13 @@ final class AppModel {
         let valid = try DNSValidator.validate(profile)
         if let i = customProfiles.firstIndex(where: { $0.id == valid.id }) { customProfiles[i] = valid } else { customProfiles.append(valid) }
         profileStore.save(customProfiles)
+        Task { await routeEditor.profileChanged(valid.id) }      // a rename follows; changed resolver settings are verified first
     }
 
     func deleteCustom(_ id: String) {
         customProfiles.removeAll { $0.id == id }
         profileStore.save(customProfiles)
+        Task { await routeEditor.profileDeleted(id) }           // its domains are refused, never sent to another resolver
         if selection.customProfileID == id { selection.customProfileID = nil }
     }
 

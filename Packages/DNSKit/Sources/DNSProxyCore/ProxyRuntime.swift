@@ -42,6 +42,27 @@ import SystemConfiguration
     /// The rule tester: a JSON `RuleInspectionRequest`, decided against the filter, settings and routing in force now. Reply: JSON
     /// `RuleInspection` with the policy version and digest it was decided under. On demand only; nothing is recorded.
     func inspect(_ request: Data, reply: @escaping (Data?) -> Void)
+
+    // Protocol version 6 (Phase 4).
+    /// JSON `RouteVerificationRequest`: checks a resolver before a route to it is saved, over its own encrypted transport, with a
+    /// client of its own that is closed afterwards. Changes nothing in force. Reply: JSON `RouteVerificationAck`.
+    func verifyRoute(_ request: Data, reply: @escaping (Data?) -> Void)
+    /// JSON `RoutingPolicy`: the routes and resolver settings in force (an empty policy when there are none). Read only: the app
+    /// compares it with what it shows, adopts the resolver settings verified by an earlier version, and republishes when they differ.
+    func fetchRouting(reply: @escaping (Data?) -> Void)
+
+    // Protocol version 7 (Phase 6 Batch C). Optional in the protocol so test doubles of the earlier calls need not implement them;
+    // the extension always does.
+    /// The lookup tool: a JSON `DiagnosticLookupRequest`, resolved through the running pipeline. One at a time, at most
+    /// `DiagnosticLookupGate.perMinute` a minute. Reply: JSON `DiagnosticLookupResult` (always, with a status). Nothing is kept (while
+    /// query inspection runs, the lookup appears in it, marked as the lookup tool's).
+    @objc optional func lookup(_ request: Data, reply: @escaping (Data?) -> Void)
+    /// Cancels the running lookup with this id. Reply: true when it was running.
+    @objc optional func cancelLookup(_ id: UInt64, reply: @escaping (Bool) -> Void)
+    /// Query inspection (Phase 6 Batch D): a JSON `QueryInspectionRequest` (start, stop, clear, fetch). Reply: JSON
+    /// `QueryInspectionSnapshot`, or nil for a request that is oversized or unreadable. Entries leave the extension only here.
+    /// A capture belongs to the connection that sent Start, and ends with it (the app keeps that connection open while it captures).
+    @objc optional func inspection(_ request: Data, reply: @escaping (Data?) -> Void)
 }
 
 /// Persists the last good filter and runtime settings so protection survives reboots without the app running.
@@ -56,14 +77,18 @@ public final class ProxyStore: @unchecked Sendable {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .localDomainMask)[0].appendingPathComponent("DNS Resolver Proxy", isDirectory: true)
     }
 
+    /// The store is root-only (0700 in a directory only root can write to). A symbolic link, or a store that is not a directory,
+    /// is refused: the save fails and what is already in force stays in force.
     private func ensure() throws {
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)   // also tightens a directory made by an older build
+        try PrivateFiles.prepareDirectory(dir)
+        PrivateFiles.secureOnce(dir)
     }
+    /// Tightens files an older build left readable, once; later calls cost one lstat. Never deletes or rewrites anything.
+    @discardableResult
+    public func secureExistingFiles() -> PrivateFiles.Tightening { PrivateFiles.secureOnce(dir) }
     /// Private files: the filter holds the user's own rules and upstream.json may hold a profile identifier.
     private func put(_ data: Data, to url: URL) throws {
-        if let writer { try writer(data, url) } else { try data.write(to: url, options: .atomic) }
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        if let writer { try writer(data, url); PrivateFiles.makePrivate(url) } else { try PrivateFiles.write(data, to: url) }
     }
     private var filterURL: URL { dir.appendingPathComponent("filter.bin") }
     private var previousURL: URL { dir.appendingPathComponent("filter.prev.bin") }
@@ -73,7 +98,7 @@ public final class ProxyStore: @unchecked Sendable {
         try ensure()
         if FileManager.default.fileExists(atPath: filterURL.path) {
             try? FileManager.default.removeItem(at: previousURL)
-            try? FileManager.default.copyItem(at: filterURL, to: previousURL)
+            if (try? FileManager.default.copyItem(at: filterURL, to: previousURL)) != nil { PrivateFiles.makePrivate(previousURL) }
         }
         try put(blob, to: filterURL)
     }
@@ -116,16 +141,26 @@ public final class ProxyStore: @unchecked Sendable {
 
     /// The generation in `data`, only if it is complete: the checksum holds, both parts are valid, and nothing is left over.
     static func decodePolicy(_ data: Data, validateFilter: Bool = true) -> PersistedPolicy? {
-        let d = Data(data)                                   // a fresh base index
+        decodePolicyAndFilter(data, validateFilter: validateFilter)?.policy
+    }
+
+    /// `decodePolicy`, also returning the filter it decoded to validate it (nil when the filter is empty or was not validated), so a
+    /// start decodes the filter once (Phase 7 Batch 7C). The parts are slices of `data`: nothing is copied but the small settings.
+    static func decodePolicyAndFilter(_ data: Data, validateFilter: Bool = true) -> (policy: PersistedPolicy, filter: CompiledFilter?)? {
+        let d = data.startIndex == 0 ? data : Data(data)     // a base index of 0, copied only when given a slice
         guard d.count >= 8 + 8 + 4 + 4 + 32, d.prefix(8) == magic else { return nil }
         func be(_ at: Int, _ n: Int) -> UInt64 { d[at..<at + n].reduce(0) { $0 << 8 | UInt64($1) } }
         let version = be(8, 8), fl = Int(be(16, 4)), rl = Int(be(20, 4))
         guard fl >= 0, rl >= 0, fl <= 512 << 20, rl < FilterSettings.Runtime.maxEncodedBytes, d.count == 24 + fl + rl + 32 else { return nil }
         guard Data(SHA256.hash(data: d.prefix(d.count - 32))) == d.suffix(32) else { return nil }
-        let filter = Data(d[24..<24 + fl]), runtime = Data(d[24 + fl..<24 + fl + rl])
-        if validateFilter, !filter.isEmpty, (try? FilterBlob.decode(filter)) == nil { return nil }
+        let filter = d[24..<24 + fl], runtime = Data(d[24 + fl..<24 + fl + rl])
+        var decoded: CompiledFilter? = nil
+        if validateFilter, !filter.isEmpty {
+            guard let f = try? FilterBlob.decode(filter) else { return nil }
+            decoded = f
+        }
         guard (try? JSONDecoder().decode(FilterSettings.Runtime.self, from: runtime)) != nil else { return nil }
-        return PersistedPolicy(version: version, filter: filter, runtime: runtime)
+        return (PersistedPolicy(version: version, filter: filter, runtime: runtime), decoded)
     }
 
     /// Why a policy change was not saved (nothing was written and the policy in force is unchanged).
@@ -146,6 +181,7 @@ public final class ProxyStore: @unchecked Sendable {
     /// separate files of an older build) does a partial change start from those files or from nothing.
     public func savePolicy(filter: Data?, runtime: Data?, version: UInt64, expectedVersion: UInt64? = nil) throws {
         try ensure()
+        if filter == nil, writer == nil, saveKeepingFilter(runtime: runtime, version: version, expectedVersion: expectedVersion) { return }
         let fm = FileManager.default
         let latest = readEnvelope(policyURL).flatMap { Self.decodePolicy($0, validateFilter: false) }
         var stored: PersistedPolicy? = nil
@@ -169,33 +205,119 @@ public final class ProxyStore: @unchecked Sendable {
         let tmp = dir.appendingPathComponent("policy.prev.tmp")
         try? fm.removeItem(at: tmp)
         guard (try? fm.copyItem(at: policyURL, to: tmp)) != nil else { return }
+        PrivateFiles.makePrivate(tmp)                         // owner-only before it takes the fallback name
         if rename(tmp.path, previousPolicyURL.path) != 0 { try? fm.removeItem(at: tmp) }
+    }
+
+    /// Test seam for `saveKeepingFilter`: called at each step ("cloned", "checked", "written"); false stops there as a failure would.
+    var keepingFilterStep: (@Sendable (String) -> Bool)?
+
+    /// Phase 7 Batch 7D: a change that keeps the latest generation's filter (settings only, or the same filter again), saved without
+    /// writing the filter again. The latest file is cloned (APFS copy-on-write: the clone shares the filter's blocks), the clone's
+    /// header, settings and checksum are replaced, the clone is flushed and renamed over the latest. The file format, the fallback
+    /// copy and the single atomic rename are those of a full save; only the blocks that change are written.
+    ///
+    /// The latest is verified in the same pass that computes the new checksum (the filter is read in 1 MB pieces, never held whole),
+    /// so a damaged latest, or one that is not the generation in force, is never kept (A45-03). `runtime` nil keeps the settings too
+    /// (only the version changes). Any failure, or a file system without clones, returns false with nothing changed (the unfinished
+    /// clone is removed), and `savePolicy` then takes the full path, which refuses or writes exactly as before.
+    private func saveKeepingFilter(runtime: Data?, version: UInt64, expectedVersion: UInt64?) -> Bool {
+        let fm = FileManager.default
+        let tmp = dir.appendingPathComponent("policy.next.tmp")
+        try? fm.removeItem(at: tmp)                           // left by an earlier save that was interrupted
+        guard clonefile(policyURL.path, tmp.path, UInt32(CLONE_NOFOLLOW)) == 0 else { return false }
+        var renamed = false
+        defer { if !renamed { try? fm.removeItem(at: tmp) } }
+        guard keepingFilterStep?("cloned") ?? true else { return false }
+        let fd = open(tmp.path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG else { return false }
+        let size = Int(st.st_size)
+        func read(_ offset: Int, _ count: Int) -> Data? {
+            var d = Data(count: count)
+            let got = d.withUnsafeMutableBytes { pread(fd, $0.baseAddress, count, off_t(offset)) }
+            return got == count ? d : nil
+        }
+        func be(_ d: Data, _ at: Int, _ n: Int) -> UInt64 { d[at..<at + n].reduce(0) { $0 << 8 | UInt64($1) } }
+        guard size >= 8 + 8 + 4 + 4 + 32, size <= Self.maxEnvelope, let head = read(0, 24), head.prefix(8) == Self.magic else { return false }
+        let fl = Int(be(head, 16, 4)), rl = Int(be(head, 20, 4)), end = 24 + fl
+        guard fl <= 512 << 20, rl < FilterSettings.Runtime.maxEncodedBytes, size == end + rl + 32 else { return false }
+        if let expectedVersion, be(head, 8, 8) != expectedVersion { return false }
+        guard let oldRuntime = read(end, rl), let oldSum = read(end + rl, 32) else { return false }
+        let settings = runtime ?? oldRuntime
+        var newHead = Self.magic
+        for (v, n) in [(version, 8), (UInt64(fl), 4), (UInt64(settings.count), 4)] {
+            for i in stride(from: n - 1, through: 0, by: -1) { newHead.append(UInt8((v >> (8 * UInt64(i))) & 0xFF)) }
+        }
+        var old = SHA256(), new = SHA256()
+        old.update(data: head); new.update(data: newHead)
+        var at = 24
+        var buffer = [UInt8](repeating: 0, count: min(1 << 20, max(fl, 1)))     // one buffer for every piece
+        while at < end {
+            let n = min(buffer.count, end - at)
+            let ok = buffer.withUnsafeMutableBytes { b -> Bool in
+                guard pread(fd, b.baseAddress, n, off_t(at)) == n else { return false }
+                let piece = UnsafeRawBufferPointer(rebasing: b[..<n])
+                old.update(bufferPointer: piece); new.update(bufferPointer: piece)
+                return true
+            }
+            guard ok else { return false }
+            at += n
+        }
+        old.update(data: oldRuntime); new.update(data: settings)
+        guard Data(old.finalize()) == oldSum, (try? JSONDecoder().decode(FilterSettings.Runtime.self, from: oldRuntime)) != nil,
+              keepingFilterStep?("checked") ?? true else { return false }
+        let tail = settings + Data(new.finalize())
+        func write(_ d: Data, _ offset: Int) -> Bool { d.withUnsafeBytes { pwrite(fd, $0.baseAddress, d.count, off_t(offset)) } == d.count }
+        guard write(newHead, 0), ftruncate(fd, off_t(end)) == 0, write(tail, end), fsync(fd) == 0, fchmod(fd, PrivateFiles.fileMode) == 0,
+              keepingFilterStep?("written") ?? true else { return false }
+        keepLatestAsFallback()                                // the latest was verified sound above
+        guard rename(tmp.path, policyURL.path) == 0 else { return false }
+        renamed = true
+        return true
     }
 
     /// The newest complete generation: the latest file, else the previous one. The two separate files an older build wrote are used
     /// only when no envelope has ever been written (an upgrade); once one exists they are never trusted again, so a damaged envelope
     /// cannot resurrect a half-old, half-new state.
-    public func loadPolicy() -> PersistedPolicy? {
+    public func loadPolicy() -> PersistedPolicy? { loadPolicyAndFilter()?.policy }
+
+    /// `loadPolicy`, with the filter it decoded while validating the generation (nil when it holds none). Same files, same order, same
+    /// checks; the filter is decoded once instead of once to validate and once more to use (Phase 7 Batch 7C).
+    public func loadPolicyAndFilter() -> (policy: PersistedPolicy, filter: CompiledFilter?)? {
         let fm = FileManager.default
         var sawEnvelope = false
         for url in [policyURL, previousPolicyURL] where fm.fileExists(atPath: url.path) {
             sawEnvelope = true
-            if let d = readEnvelope(url), let p = Self.decodePolicy(d) { return p }
+            if let d = readEnvelope(url), let p = Self.decodePolicyAndFilter(d) { return p }
         }
         guard !sawEnvelope else { return nil }
-        let filter = (try? Data(contentsOf: filterURL)).flatMap { (try? FilterBlob.decode($0)) != nil ? $0 : nil }
-        let rawRuntime = (try? Data(contentsOf: runtimeURL)).flatMap { (try? JSONDecoder().decode(FilterSettings.Runtime.self, from: $0)) != nil ? $0 : nil }
-        if let f = filter ?? (try? Data(contentsOf: previousURL)).flatMap({ (try? FilterBlob.decode($0)) != nil ? $0 : nil }) {
-            return PersistedPolicy(version: 0, filter: f, runtime: rawRuntime ?? Data())
+        func valid(_ url: URL) -> (Data, CompiledFilter)? {
+            guard let d = try? Data(contentsOf: url), let f = try? FilterBlob.decode(d) else { return nil }
+            return (d, f)
         }
-        if let r = rawRuntime { return PersistedPolicy(version: 0, filter: Data(), runtime: r) }
+        let rawRuntime = (try? Data(contentsOf: runtimeURL)).flatMap { (try? JSONDecoder().decode(FilterSettings.Runtime.self, from: $0)) != nil ? $0 : nil }
+        if let found = valid(filterURL) ?? valid(previousURL) {
+            return (PersistedPolicy(version: 0, filter: found.0, runtime: rawRuntime ?? Data()), found.1)
+        }
+        if let r = rawRuntime { return (PersistedPolicy(version: 0, filter: Data(), runtime: r), nil) }
         return nil
     }
 
     private var upstreamURL: URL { dir.appendingPathComponent("upstream.json") }
-    public func saveUpstream(_ c: DNSProxyConfiguration) throws {
+    /// Writes only when the saved resolver differs. After every restart of the extension the app verifies the same resolver again,
+    /// and that used to rewrite an unchanged file each time (Phase 7 Batch 7G). Keys are sorted, so equal content is equal bytes;
+    /// a copy an earlier build wrote in another key order counts as equal by its content. Returns false when nothing was written.
+    @discardableResult
+    public func saveUpstream(_ c: DNSProxyConfiguration) throws -> Bool {
+        let data = try JSONEncoder.sorted.encode(c)
+        if let old = BoundedFile.read(upstreamURL, limit: 64 << 10),
+           old == data || (try? JSONDecoder().decode(DNSProxyConfiguration.self, from: old)) == c { return false }
         try ensure()
-        try put(JSONEncoder().encode(c), to: upstreamURL)
+        try put(data, to: upstreamURL)
+        return true
     }
     /// The resolver last given to the proxy, so it can start after a reboot without the app.
     public func loadUpstream() -> DNSProxyConfiguration? {
@@ -210,10 +332,26 @@ public final class ProxyStore: @unchecked Sendable {
         (try? Data(contentsOf: runtimeURL)).flatMap { try? JSONDecoder().decode(FilterSettings.Runtime.self, from: $0) }
     }
 
+    private var anchorsURL: URL { dir.appendingPathComponent("exception-anchors.json") }
+    /// Phase 4: what keeps exceptions made before a restart ending on time (`ExceptionAnchors`). Written at a start or a commit only.
+    public func saveExceptionAnchors(_ a: ExceptionAnchors) throws {
+        try ensure()
+        try put(JSONEncoder().encode(a), to: anchorsURL)
+    }
+    /// nil when there is none, or it cannot be read (then every exception from an earlier boot is anchored again from the wall clock).
+    public func loadExceptionAnchors() -> ExceptionAnchors? {
+        BoundedFile.read(anchorsURL, limit: 256 << 10).flatMap { try? JSONDecoder().decode(ExceptionAnchors.self, from: $0) }
+    }
+
     private var forwardersURL: URL { dir.appendingPathComponent("forwarders.json") }
     public func saveForwarders(_ list: [ConditionalForwarder]) throws {
         try ensure()
         try put(JSONEncoder().encode(list), to: forwardersURL)
+    }
+    /// True when forwarders.json exists but cannot be read as a forwarder list (it is left untouched).
+    public var hasUnreadableForwarders: Bool {
+        guard let d = try? Data(contentsOf: forwardersURL) else { return FileManager.default.fileExists(atPath: forwardersURL.path) }
+        return (try? JSONDecoder().decode([ConditionalForwarder].self, from: d)) == nil
     }
     /// The encrypted forwarders last applied (each still subject to the strict policy), so split DNS works after a reboot without the app.
     public func loadForwarders() -> [ConditionalForwarder] {
@@ -248,12 +386,65 @@ public final class ProxyRuntime: NSObject, NSXPCListenerDelegate, DNSProxyContro
     private let makeUpstream: @Sendable (DNSProxyConfiguration) -> any DNSUpstream
     private let verificationTimeout: Duration
     private let extensionBuild: String
+    /// The process the status report names (the extension's own; a seam so a test can stand for a restarted extension in one process).
+    private let processID: Int32
+    /// Phase 4: the clocks exceptions are decided by (a seam for tests); the pipeline reads the same one.
+    private let exceptionClock: @Sendable () -> ExceptionClock
+    /// The anchors in force (loaded at the first start, replaced at each commit that compiles routes).
+    private var anchors: ExceptionAnchors?
 
     public init(store: ProxyStore, makeUpstream: @escaping @Sendable (DNSProxyConfiguration) -> any DNSUpstream = { UpstreamFactory.makeSingle($0) },
                 verificationTimeout: Duration = .seconds(8),
-                extensionBuild: String = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "unknown") {
+                extensionBuild: String = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "unknown",
+                exceptionClock: @escaping @Sendable () -> ExceptionClock = { ExceptionClock.now() },
+                processID: Int32 = ProcessInfo.processInfo.processIdentifier) {
         self.store = store; self.makeUpstream = makeUpstream; self.verificationTimeout = verificationTimeout
-        self.extensionBuild = extensionBuild; super.init()
+        self.extensionBuild = extensionBuild; self.exceptionClock = exceptionClock; self.processID = processID; super.init()
+        pipeline.exceptionClock = exceptionClock
+    }
+
+    /// Phase 4: compiles `routing` with its exceptions (or, when it has none of its own, these settings' Build 66 exceptions) anchored
+    /// to this boot. One clock reading; no I/O. The anchors returned are kept (`keepAnchors`) only once the table is in force.
+    /// `published`: the routing as saved, when `routing` is what `RouteRecovery` could restore of it.
+    /// Ended exceptions are left out of the table (P4-ABC-09): their routes and resolvers go with the commit that finds them ended. Their
+    /// anchors are kept, so an ended exception published again is still ended.
+    /// `atStart`: compiled by `loadPersisted`, where unreadable anchors mean they were lost (`ExceptionAnchors.anchor`, `lost`).
+    private func compileRouting(_ routing: RoutingPolicy, legacy: [TemporaryException], published: RoutingPolicy? = nil,
+                                atStart: Bool = false) -> (RouteCompiler.Result, ExceptionAnchors?) {
+        let own = routing.exceptions
+        let given = own ?? []
+        // Build 66's list was never checked against the public suffix list: an entry that is too broad is left out (and said so).
+        var useLegacy = own == nil ? legacy : []
+        if !useLegacy.isEmpty {
+            let issues = BroadDomainCheck.issues(useLegacy.map { ($0.domain, .domainAndSubdomains) })
+            let kept = zip(useLegacy, issues).filter { $0.1 == nil }.map(\.0)
+            if kept.count < useLegacy.count {
+                diagnostics.log(.warning, "exceptions", "\(useLegacy.count - kept.count) exception(s) from an earlier version cover a whole public suffix and are not applied.")
+            }
+            useLegacy = kept
+        }
+        guard given.contains(where: { $0.expiry != nil }) || !useLegacy.isEmpty else {
+            // P4-ABC-05: Build 66 entries were given and none passed. An explicit empty list replaces them; nil would leave the settings'
+            // own list, rejected entries included, in force.
+            let replacing: [DomainException]?? = own == nil && !legacy.isEmpty ? .some([]) : nil
+            return (RouteCompiler.compile(routing, exceptions: replacing, previous: pipeline.routesInForce(), published: published, make: makeUpstream), nil)
+        }
+        let stored = lock.withLock { anchors } ?? store.loadExceptionAnchors()
+        let clock = exceptionClock()
+        let lost = atStart && stored == nil
+        let a = ExceptionAnchors.anchor(given, legacy: useLegacy, stored: stored, lost: lost, clock: clock)
+        let inForce = a.exceptions.filter { $0.isActive(at: clock) }
+        if lost, let n = a.anchors?.anchors.count, n > 0 {          // every one anchored here was anchored as ended
+            diagnostics.log(.warning, "exceptions", "The saved end times of \(n) exception(s) made before the restart could not be read; they were ended.")
+        }
+        return (RouteCompiler.compile(routing, exceptions: .some(inForce), previous: pipeline.routesInForce(), published: published, make: makeUpstream), a.anchors)
+    }
+    private func keepAnchors(_ a: ExceptionAnchors?) {
+        guard let a else { return }
+        let changed = lock.withLock { () -> Bool in defer { anchors = a }; return anchors != a }
+        guard changed else { return }
+        do { try store.saveExceptionAnchors(a) }
+        catch { diagnostics.log(.warning, "exceptions", "The end times of exceptions made before the restart could not be saved; they are kept in memory.") }
     }
 
     /// Loads persisted state once. Safe to call on every start.
@@ -261,15 +452,50 @@ public final class ProxyRuntime: NSObject, NSXPCListenerDelegate, DNSProxyContro
         lock.lock(); let already = loaded; loaded = true; lock.unlock()
         guard !already else { return }
         // One complete generation, or nothing: the filter and the settings it was published with never come from different ones.
-        guard let p = store.loadPolicy() else { return }
-        let f = p.filter.isEmpty ? nil : try? FilterBlob.decode(p.filter)
-        let r = p.runtime.isEmpty ? nil : try? JSONDecoder().decode(FilterSettings.Runtime.self, from: p.runtime)
-        let digest = f == nil ? nil : PolicyFingerprint.blobDigest(p.filter)
-        lock.withLock {
-            policyVersion = max(policyVersion, p.version)
-            policyDigest = digest
-            if let f, let r { pipeline.setPolicy(filter: f, runtime: r) } else if let f { pipeline.setFilter(f) } else if let r { pipeline.setRuntime(r) }
+        let loaded = store.loadPolicyAndFilter()
+        let p = loaded?.policy, f = loaded?.filter           // decoded once, while the generation was validated (Phase 7 Batch 7C)
+        let r = p.flatMap { $0.runtime.isEmpty ? nil : try? JSONDecoder().decode(FilterSettings.Runtime.self, from: $0.runtime) }
+        let digest = f == nil ? nil : p.map { PolicyFingerprint.blobDigest($0.filter) }
+        // Phase 4: the routes committed with these settings; a policy from Build 66 or earlier has none, and its forwarders are
+        // migrated from forwarders.json (left in place, so a rollback still finds them).
+        var routing = r?.routing
+        var note: String? = nil
+        if routing == nil {
+            let legacy = store.loadForwarders()
+            if !legacy.isEmpty { routing = RoutingPolicy.fromLegacy(legacy) }
+            else if store.hasUnreadableForwarders { note = "The saved private-domain resolvers could not be read; they were left as they are." }
         }
+        // P4-ABC-02: routes that no longer validate are restored as far as is safe, never dropped: a private domain they routed is refused
+        // rather than sent to the main resolver. The table keeps the saved routing as its source.
+        var published: RoutingPolicy? = nil
+        if let saved = routing {
+            let restored = RouteRecovery.restore(saved)
+            if let why = restored.note { note = why; published = saved; routing = restored.inForce }
+        }
+        // P4-R03: the copy Build 66 reads follows the saved routes. A stop between the commit's two writes (the policy, then this copy)
+        // left it a step behind; it is brought into step once here, and only when it differs.
+        if let saved = r?.routing {
+            let copy = saved.legacyForwarders
+            let readable = copy.filter { $0.resolver.isPermitted && PrivateDomains.normalize($0.domain) != nil }     // as loadForwarders reads it
+            if store.loadForwarders() != readable { try? store.saveForwarders(copy) }
+        }
+        // Build 66's own exceptions, when no routes carry any: converted and anchored like the others.
+        let legacy = r?.temporaryExceptions ?? []
+        if routing == nil, !legacy.isEmpty { routing = .empty }
+        let compiled = routing.map { compileRouting($0, legacy: legacy, published: published, atStart: true) }
+        let built = compiled?.0
+        keepAnchors(compiled?.1)
+        lock.withLock {
+            if let p { policyVersion = max(policyVersion, p.version) }
+            policyDigest = digest
+            settingsDigest = p.flatMap { $0.runtime.isEmpty ? nil : PolicyFingerprint.blobDigest($0.runtime) }
+            routingNote = note
+            if let f, let r { pipeline.setPolicy(filter: f, runtime: r, routes: built?.routes) }
+            else if let f { pipeline.setFilter(f); built.map { pipeline.setRoutes($0.routes) } }
+            else if let r { pipeline.setRuntime(r, routes: built?.routes) }
+            else if let built { pipeline.setRoutes(built.routes) }
+        }
+        if let note { diagnostics.log(.warning, "split-dns", note) }
     }
 
     /// The resolver saved by the last `applyUpstream`, for a start that carries no configuration of its own.
@@ -288,7 +514,15 @@ public final class ProxyRuntime: NSObject, NSXPCListenerDelegate, DNSProxyContro
 
     /// Decides what to run from the start options, else the last verified resolver. Never forwards to a resolver the policy refuses.
     public func start(options: [String: Any]?) -> StartOutcome {
+        store.secureExistingFiles()                           // once per store, then one lstat per start
         loadPersisted()
+        // Phase 7 Batch 7H: the open-file limit this process really runs with (launchd's default is 256; nothing here changes it).
+        // Every upstream connection takes one descriptor, so this bounds how many can be open at once.
+        var files = rlimit()
+        if getrlimit(RLIMIT_NOFILE, &files) == 0 {
+            let hard = files.rlim_max >= rlim_t(Int64.max) ? "none" : String(files.rlim_max)
+            diagnostics.log(.info, "resources", "Open-file limit: \(files.rlim_cur) (hard limit \(hard)).")
+        }
         lock.withLock { lifecycle += 1; stopped = false }
         let outcome: StartOutcome
         switch DNSProxyConfiguration.inspect(providerConfiguration: options) {
@@ -298,7 +532,8 @@ public final class ProxyRuntime: NSObject, NSXPCListenerDelegate, DNSProxyContro
         case .rejected(let c):
             outcome = persistedUpstream().map { .resolver($0) } ?? .failClosed(rejected: c, reason: StrictPolicy.refusal(for: c.transport) ?? "The saved resolver is not supported.")
         case .none:
-            outcome = persistedUpstream().map { .resolver($0) } ?? .failClosed(rejected: nil, reason: "No resolver is configured.")
+            // The system's copy holds no resolver (P5-15, or nothing was ever saved): the extension's own saved resolver, else wait.
+            outcome = persistedUpstream().map { .resolver($0) } ?? .failClosed(rejected: nil, reason: Self.awaitingConfigurationReason)
         }
         switch outcome {
         case .resolver(let c): configure(c)
@@ -308,13 +543,16 @@ public final class ProxyRuntime: NSObject, NSXPCListenerDelegate, DNSProxyContro
             lock.withLock { failClosedReason = reason }
         }
         if case .resolver = outcome { lock.withLock { failClosedReason = nil } }
-        installForwarders(store.loadForwarders())
         startPrivateDomainWatch()
         startPathMonitor()
         return outcome
     }
     private var failClosedReason: String?
     public var currentFailClosedReason: String? { lock.withLock { failClosedReason } }
+    /// Why a start with no saved resolver refuses lookups. Nothing is forwarded anywhere, no built-in resolver is chosen, and the
+    /// state ends only when the app's verified switch arrives over the authenticated control channel.
+    public static let awaitingConfigurationReason =
+        "No resolver is saved for the DNS proxy on this Mac yet: it refuses every lookup until DNS Resolver applies the one you chose."
 
     // MARK: Network path (D36-08)
     //
@@ -488,13 +726,6 @@ public final class ProxyRuntime: NSObject, NSXPCListenerDelegate, DNSProxyContro
         #endif
     }
 
-    private func installForwarders(_ list: [ConditionalForwarder]) {
-        pipeline.setForwarders(list.compactMap { f in
-            guard let d = PrivateDomains.normalize(f.domain), f.resolver.isPermitted else { return nil }
-            return (d, makeUpstream(f.resolver), f.resolver.displayName)
-        })
-    }
-
     /// Verifies that `upstream` answers for `domain` (an SOA query for the domain itself: NOERROR or NXDOMAIN proves the encrypted
     /// resolver is reachable and speaking DNS; an internal resolver need not answer public names).
     static func verifyForwarder(_ upstream: any DNSUpstream, domain: String, timeout: Duration) async throws {
@@ -511,34 +742,98 @@ public final class ProxyRuntime: NSObject, NSXPCListenerDelegate, DNSProxyContro
         }
     }
 
+    /// The largest forwarder list accepted over XPC: the settings message it ends up in has the same bound.
+    public static let maxForwarderBytes = FilterSettings.Runtime.maxEncodedBytes
+
+    /// Protocol 4 (Build 66's forwarder list), kept callable: every resolver is checked as before, then the list replaces the
+    /// private-network routes for whole domains through the same versioned commit as every other policy change (other routes stay).
     public func applyForwarders(_ json: Data) async -> ForwardersAck {
+        // Phase 5 (P5-05): bounded before decoding and before any resolver is contacted. The list becomes private-network routes in the
+        // settings, so it can never be larger than the settings message or hold more routes or resolvers than a saved policy may.
+        guard json.count <= Self.maxForwarderBytes else { return ForwardersAck(applied: false, error: "The forwarder list is too large.", domains: []) }
         guard let list = try? JSONDecoder().decode([ConditionalForwarder].self, from: json) else { return ForwardersAck(applied: false, error: "The forwarder list could not be read.", domains: []) }
-        var built: [(domain: String, upstream: any DNSUpstream, name: String)] = []
+        guard list.count <= RoutingPolicy.hardMaxRoutes, Set(list.map(\.resolver.identity)).count <= RoutingPolicy.hardMaxTargets else {
+            return ForwardersAck(applied: false, error: "The forwarder list has more domains or resolvers than can be kept.", domains: [])
+        }
         var seen: Set<String> = []
+        var accepted: [ConditionalForwarder] = []
         for f in list {
-            guard let d = PrivateDomains.normalize(f.domain) else {
-                for b in built { await b.upstream.close() }
-                return ForwardersAck(applied: false, error: "“\(f.domain)” is not a domain name.", domains: [])
-            }
+            guard let d = PrivateDomains.normalize(f.domain) else { return ForwardersAck(applied: false, error: "“\(f.domain)” is not a domain name.", domains: []) }
             guard seen.insert(d).inserted else { continue }
             guard f.resolver.isPermitted else {
-                for b in built { await b.upstream.close() }
                 return ForwardersAck(applied: false, error: "The resolver for \(d) is not allowed: \(f.resolver.validationIssue ?? "only encrypted resolvers at IP addresses are allowed").", domains: [])
             }
-            let u = makeUpstream(f.resolver)
-            do { try await Self.verifyForwarder(u, domain: d, timeout: verificationTimeout) } catch {
-                await u.close()
-                for b in built { await b.upstream.close() }
-                let cause = FailureCause.classify(error)
-                diagnostics.log(.warning, "split-dns", "A private-domain resolver could not be verified (\(cause)); nothing was changed.")
-                return ForwardersAck(applied: false, error: "\(f.resolver.displayName) did not answer for \(d) over \(f.resolver.protocolName): \(FailureCause.reason(cause, serverName: f.resolver.serverName)). Nothing was changed.", domains: [])
+            if let why = await checkResolver(f.resolver, domain: d, network: .privateNetwork) {
+                diagnostics.log(.warning, "split-dns", "A private-domain resolver could not be verified; nothing was changed.")
+                return ForwardersAck(applied: false, error: why, domains: [])
             }
-            built.append((d, u, f.resolver.displayName))
+            accepted.append(ConditionalForwarder(domain: d, resolver: f.resolver))
         }
-        pipeline.setForwarders(built)
-        do { try store.saveForwarders(list) } catch { diagnostics.log(.warning, "split-dns", "Private-domain resolvers are in use but could not be saved.") }
-        diagnostics.log(.info, "split-dns", "Private-domain resolvers applied: \(built.count).")
-        return ForwardersAck(applied: true, domains: built.map(\.domain))
+        let incoming = RoutingPolicy.fromLegacy(accepted)
+        // P4-ABC-06: the routes in force are read and changed under the commit lock, and every resolver a route or an exception names is
+        // kept (an exception's resolver is never dropped because no route uses it).
+        let why = commitPolicy(filter: nil, runtime: nil, version: nil, edit: { [pipeline] runtime in
+            runtime.routing = Self.replacingForwarders(in: pipeline.routesInForce().source ?? .empty, with: incoming)
+        })
+        // P4-R03: the copy Build 66 reads is written by that commit, under its lock, from the routes it put in force; never again here.
+        if let why { return ForwardersAck(applied: false, error: why, domains: []) }
+        diagnostics.log(.info, "split-dns", "Private-domain resolvers applied: \(accepted.count).")
+        return ForwardersAck(applied: true, domains: accepted.map(\.domain))
+    }
+
+    /// `current` with its private-network routes for whole domains replaced by `incoming` (Build 66's forwarder list). P4-R03: a resolver
+    /// key the kept routes or exceptions use keeps the resolver they were verified with; an incoming resolver that differs under that
+    /// key is added under a key of its own (its identity), and only its own routes name it.
+    static func replacingForwarders(in current: RoutingPolicy, with incoming: RoutingPolicy) -> RoutingPolicy {
+        var next = current
+        next.routes.removeAll { $0.network == .privateNetwork && $0.match == .domainAndSubdomains }
+        let keptUse = Set(next.routes.compactMap(\.target) + (next.exceptions ?? []).compactMap(\.target))
+        var renamed: [String: String] = [:]
+        for key in incoming.targets.keys.sorted() {
+            let c = incoming.targets[key]!
+            guard keptUse.contains(key), let held = next.targets[key], held != c else { next.targets[key] = c; continue }
+            let k = RoutingPolicy.identityKey(c, in: next.targets, also: incoming.targets)
+            next.targets[k] = c; renamed[key] = k
+        }
+        next.routes += incoming.routes.map { r in var r = r; if let t = r.target, let k = renamed[t] { r.target = k }; return r }
+        let used = Set(next.routes.compactMap(\.target) + (next.exceptions ?? []).compactMap(\.target))
+        next.targets = next.targets.filter { used.contains($0.key) }
+        return next
+    }
+
+    /// One resolver check for a route, with a client of its own that is closed afterwards. nil when it passed, otherwise why not.
+    func checkResolver(_ c: DNSProxyConfiguration, domain: String, network: DomainRoute.Network) async -> String? {
+        let u = makeUpstream(c)
+        defer { Task { await u.close() } }
+        do {
+            switch network {
+            case .privateNetwork: try await Self.verifyForwarder(u, domain: domain, timeout: verificationTimeout)
+            case .publicInternet: _ = try await Self.verify(u, config: c, timeout: verificationTimeout)
+            }
+            return nil
+        } catch {
+            let cause = FailureCause.classify(error)
+            return "\(c.displayName) did not answer for \(domain) over \(c.protocolName): \(FailureCause.reason(cause, serverName: c.serverName))."
+        }
+    }
+
+    public func fetchRouting(reply: @escaping (Data?) -> Void) {
+        reply(try? JSONEncoder().encode(pipeline.routesInForce().source ?? .empty))
+    }
+
+    public func verifyRoute(_ request: Data, reply: @escaping (Data?) -> Void) {
+        nonisolated(unsafe) let reply = reply
+        Task {
+            let ack: RouteVerificationAck
+            if request.count <= 64 * 1024, let r = try? JSONDecoder().decode(RouteVerificationRequest.self, from: request) {
+                if let d = RoutingPolicy.canonical(r.domain) {
+                    if let why = r.resolver.validationIssue { ack = RouteVerificationAck(verified: false, error: "This resolver is not allowed: \(why)") }
+                    else if let why = await checkResolver(r.resolver, domain: d, network: r.network) { ack = RouteVerificationAck(verified: false, error: why) }
+                    else { ack = RouteVerificationAck(verified: true) }
+                } else { ack = RouteVerificationAck(verified: false, error: "“\(r.domain)” is not a domain name.") }
+            } else { ack = RouteVerificationAck(verified: false, error: "The request could not be read.") }
+            reply(try? JSONEncoder().encode(ack))
+        }
     }
 
     private func stopPathMonitor() { lock.withLock { pathMonitor?.cancel(); pathMonitor = nil; lastPathSignature = nil } }
@@ -578,8 +873,48 @@ public final class ProxyRuntime: NSObject, NSXPCListenerDelegate, DNSProxyContro
     public func listener(_ listener: NSXPCListener, shouldAcceptNewConnection c: NSXPCConnection) -> Bool {
         c.exportedInterface = NSXPCInterface(with: DNSProxyControlProtocol.self)
         c.exportedObject = self
+        // Query inspection belongs to the connection that started it (owner, 2026-12-19): when that connection ends (the app quits, is
+        // force-quit or crashes, or closes it) the capture ends. Both handlers: either may report a peer that is gone.
+        let key = ObjectIdentifier(c), serial = inspectionOwners.register(key)
+        c.invalidationHandler = { [weak self] in self?.connectionEnded(key, serial) }
+        c.interruptionHandler = { [weak self] in self?.connectionEnded(key, serial) }
         c.resume()
         return true
+    }
+
+    /// Which open connection, if any, a query inspection capture belongs to. Plain bookkeeping under one lock: no timer, no heartbeat.
+    final class InspectionOwners: @unchecked Sendable {
+        private let lock = NSLock()
+        private var open: [ObjectIdentifier: UInt64] = [:]
+        private var next: UInt64 = 0
+        private var owner: (connection: UInt64, session: UInt64)?
+        func register(_ key: ObjectIdentifier) -> UInt64 { lock.withLock { next &+= 1; open[key] = next; return next } }
+        /// The connection closed: forget it; the session it owned, if any, is to be stopped.
+        func ended(_ key: ObjectIdentifier, _ serial: UInt64) -> UInt64? {
+            lock.withLock {
+                if open[key] == serial { open[key] = nil }
+                guard let o = owner, o.connection == serial else { return nil }
+                owner = nil
+                return o.session
+            }
+        }
+        /// Binds `session` to the connection `key`. False when that connection already closed (the caller then ends the capture).
+        func bind(_ key: ObjectIdentifier?, session: UInt64) -> Bool {
+            lock.withLock {
+                guard let key else { return true }               // not over XPC (in-process use): only the 15-minute limit applies
+                guard let serial = open[key] else { return false }
+                owner = (serial, session)
+                return true
+            }
+        }
+        func release() { lock.withLock { owner = nil } }
+        var ownerSession: UInt64? { lock.withLock { owner?.session } }
+        var openCount: Int { lock.withLock { open.count } }
+    }
+    let inspectionOwners = InspectionOwners()
+
+    private func connectionEnded(_ key: ObjectIdentifier, _ serial: UInt64) {
+        if let s = inspectionOwners.ended(key, serial) { pipeline.inspector.stop(session: s) }
     }
 
     // MARK: DNSProxyControlProtocol
@@ -597,6 +932,10 @@ public final class ProxyRuntime: NSObject, NSXPCListenerDelegate, DNSProxyContro
     /// SHA-256 (hex) of the filter blob in force, nil when none is (A45-03). Reported with the version, so the app can tell that
     /// the extension holds exactly the filter it published, not merely a filter with as many rules.
     private var policyDigest: String?
+    /// Phase 4: SHA-256 (hex) of the settings JSON in force (domain routes included).
+    private var settingsDigest: String?
+    /// Phase 4: why the saved routes could not be restored at start, if they could not.
+    private var routingNote: String?
     /// The version of the policy in force (0 before any was published or restored).
     public var currentPolicyVersion: UInt64 { lock.withLock { policyVersion } }
     /// Serialises the version check, the swap in memory and the write to disk as one step, so the order on disk is the order of the
@@ -607,8 +946,11 @@ public final class ProxyRuntime: NSObject, NSXPCListenerDelegate, DNSProxyContro
     public func applyPolicy(filter blob: Data, runtime json: Data, version: UInt64, reply: @escaping (String?) -> Void) {
         guard json.count < FilterSettings.Runtime.maxEncodedBytes, (try? JSONDecoder().decode(FilterSettings.Runtime.self, from: json)) != nil else { reply("Invalid settings."); return }
         var decoded: CompiledFilter? = nil
-        if !blob.isEmpty { do { decoded = try FilterBlob.decode(blob) } catch { reply("Rejected: \(error)"); return } }        // nothing is applied: both halves are validated first
-        reply(commitPolicy(filter: blob.isEmpty ? nil : blob, decoded: decoded, runtime: json, version: version))
+        let digest = blob.isEmpty ? nil : PolicyFingerprint.blobDigest(blob)
+        // Phase 7 Batch 7D: the filter in force sent again (the same bytes) is kept, not decoded or saved again.
+        let inForce = digest != nil && lock.withLock { policyDigest } == digest
+        if !blob.isEmpty, !inForce { do { decoded = try FilterBlob.decode(blob) } catch { reply("Rejected: \(error)"); return } }        // nothing is applied: both halves are validated first
+        reply(commitPolicy(filter: blob.isEmpty ? nil : blob, decoded: decoded, digest: digest, runtime: json, version: version))
     }
 
     /// The one path every change to the filter or its settings takes, versioned or not. `version == nil` is a change from the older
@@ -622,15 +964,38 @@ public final class ProxyRuntime: NSObject, NSXPCListenerDelegate, DNSProxyContro
     /// A45-03: a partial change is saved only on top of the generation in force; if its saved copy is damaged, nothing changes and the
     /// reply asks the app for the whole policy (`fullPolicyRequiredReply`). `decoded` is the caller's already validated decode of
     /// `blob`, so a filter is decoded once per commit.
-    private func commitPolicy(filter blob: Data?, decoded: CompiledFilter? = nil, runtime json: Data?, version: UInt64?) -> String? {
+    /// `edit` (the Build 66 forwarder call) changes the settings in force under the commit lock, so nothing committed between reading
+    /// and writing them is lost (P4-ABC-06); `runtime` is nil with it.
+    ///
+    /// Phase 7 Batch 7D: a filter with the digest of the one in force (checked again under the commit lock) is the same bytes: it is
+    /// kept, and the change is saved as a settings-only one, which writes only the settings (`ProxyStore.savePolicy`). If the saved
+    /// copy cannot be kept that way, the filter sent is saved whole, as before.
+    private func commitPolicy(filter sent: Data?, decoded: CompiledFilter? = nil, digest givenDigest: String? = nil, runtime json: Data?,
+                              version: UInt64?, edit: ((inout FilterSettings.Runtime) -> Void)? = nil) -> String? {
         var r: FilterSettings.Runtime?
         if let json { guard let x = try? JSONDecoder().decode(FilterSettings.Runtime.self, from: json) else { return "Invalid settings." }; r = x } else { r = nil }
-        let f: CompiledFilter?
-        if let decoded { f = decoded }
-        else if let blob { do { f = try FilterBlob.decode(blob) } catch { return "Rejected: \(error)" } } else { f = nil }
-        let digest = blob.map(PolicyFingerprint.blobDigest)
+        let givenDigest = givenDigest ?? sent.map(PolicyFingerprint.blobDigest)
+        func same() -> Bool { givenDigest != nil && lock.withLock { policyDigest } == givenDigest }
+        var f: CompiledFilter? = decoded
+        if f == nil, let sent, !same() { do { f = try FilterBlob.decode(sent) } catch { return "Rejected: \(error)" } }
         policyCommit.lock(); defer { policyCommit.unlock() }
+        let kept = sent != nil && same()                   // the same filter as the one in force: nothing to decode, apply or write
+        if let sent, !kept, f == nil {                 // the filter in force changed while this one waited for the lock
+            do { f = try FilterBlob.decode(sent) } catch { return "Rejected: \(error)" }
+        }
+        let blob = kept ? nil : sent, digest = kept ? nil : givenDigest
+        if kept { f = nil }
         var json = json
+        if let edit {
+            var b = pipeline.heldSegments().runtime
+            edit(&b)
+            // P5-05: built in memory, so held to the bounds a decoded policy meets; otherwise it would save but not restore.
+            if let routing = b.routing, !routing.isWithinHardBounds { return "Not applied: more routes or resolvers than can be kept." }
+            guard let encoded = try? JSONEncoder.sorted.encode(b), encoded.count < FilterSettings.Runtime.maxEncodedBytes else { return "Invalid settings." }
+            r = b; json = encoded
+        }
+        // Whether these settings name routes of their own (rather than keeping the ones in force).
+        let named = r?.routing != nil
         // P2-A01: settings without a filter describe the filter in force. A segment of that filter which they no longer define keeps
         // the activation it had (its removal arrives with the next filter). Read and saved under `policyCommit`, so the filter in
         // force cannot change in between.
@@ -638,25 +1003,76 @@ public final class ProxyRuntime: NSObject, NSXPCListenerDelegate, DNSProxyContro
             let held = pipeline.heldSegments()
             let b = given.bound(toHeld: held.ids, previous: held.runtime)
             if b != given {
-                guard let encoded = try? JSONEncoder().encode(b), encoded.count < FilterSettings.Runtime.maxEncodedBytes else { return "Invalid settings." }
+                guard let encoded = try? JSONEncoder.sorted.encode(b), encoded.count < FilterSettings.Runtime.maxEncodedBytes else { return "Invalid settings." }
                 r = b; json = encoded
             }
+        }
+        // Phase 4: settings that do not name routes keep the routes in force, in memory and in the saved generation alike, so a
+        // restart restores exactly what was in force (not only what the earlier version's copy can express). With no routes in force the
+        // settings are saved byte for byte as published.
+        if let given = r, given.routing == nil, let held = pipeline.routesInForce().source, !held.isEmpty {
+            var b = given; b.routing = held
+            guard let encoded = try? JSONEncoder.sorted.encode(b), encoded.count < FilterSettings.Runtime.maxEncodedBytes else { return "Invalid settings." }
+            r = b; json = encoded
         }
         let current = lock.withLock { policyVersion }
         let v = version ?? current + 1
         guard v > current else { return ProxyControl.stalePolicyReply }
-        do { try store.savePolicy(filter: blob, runtime: json, version: v, expectedVersion: current) }
-        catch ProxyStore.PolicyStoreError.baselineUnavailable { return ProxyControl.fullPolicyRequiredReply }
-        catch { return "Not applied: the new filter could not be saved (\(error.localizedDescription)); the previous one stays in force." }
+        // Phase 7 Batch 7D: settings byte for byte the ones in force, with no filter, change nothing. They are acknowledged without a
+        // commit: nothing is read or written and the version stays. The versions the app relies on after a restart are those of full
+        // publications, and it takes its next version from the one reported here. A filter sent again is still saved under its
+        // version, because the app records that version as the filter's. Routes restored from a copy that no longer validates
+        // (a note) still go through the checks below.
+        if sent == nil, edit == nil, let json,
+           lock.withLock({ routingNote == nil && settingsDigest == PolicyFingerprint.blobDigest(json) }) { return nil }
+        // Phase 4: the routes travel in these settings and are committed with them. They are checked and compiled before anything
+        // is written (no network I/O here: resolvers were checked when the routes were added), so a refusal changes nothing.
+        var built: RouteCompiler.Result? = nil
+        var nextAnchors: ExceptionAnchors? = nil
+        let routesGiven = r?.routing != nil
+        if let r {
+            // Without routes of their own, settings still compile when they carry Build 66 exceptions, or when the table in force
+            // holds exceptions converted from an earlier copy of that list (so a removed one never stays in force).
+            let legacyInForce = pipeline.routesInForce().localExceptions.map { !$0.isEmpty } ?? false
+            let routing = r.routing ?? (!r.temporaryExceptions.isEmpty || legacyInForce ? RoutingPolicy.empty : nil)
+            if let routing {
+                if let why = RouteValidator.issue(routing) {
+                    // P4-ABC-02: routes kept from the table in force (these settings name none) that were restored from a saved copy that no
+                    // longer validates stay restored the same way; the change itself goes ahead. Routes the settings name must validate.
+                    guard !named, pipeline.routesInForce().source == routing else { return "Not applied: \(why)" }
+                    (built, nextAnchors) = compileRouting(RouteRecovery.restore(routing).inForce, legacy: r.temporaryExceptions, published: routing)
+                } else {
+                    (built, nextAnchors) = compileRouting(routing, legacy: r.temporaryExceptions)
+                }
+            }
+        }
+        func discard() { if let created = built?.created, !created.isEmpty { Task { for u in created { await u.close() } } } }
+        do {
+            do { try store.savePolicy(filter: blob, runtime: json, version: v, expectedVersion: current) }
+            catch ProxyStore.PolicyStoreError.baselineUnavailable where kept {
+                try store.savePolicy(filter: sent, runtime: json, version: v, expectedVersion: current)   // the saved copy could not be kept: saved whole
+            }
+        }
+        catch ProxyStore.PolicyStoreError.baselineUnavailable { discard(); return ProxyControl.fullPolicyRequiredReply }
+        catch { discard(); return "Not applied: the new filter could not be saved (\(error.localizedDescription)); the previous one stays in force." }
         lock.withLock {
             policyVersion = v
             if let digest { policyDigest = digest }
+            if let json { settingsDigest = PolicyFingerprint.blobDigest(json) }
             switch (f, r) {
-            case (let f?, let r?): pipeline.setPolicy(filter: f, runtime: r)
+            case (let f?, let r?): pipeline.setPolicy(filter: f, runtime: r, routes: built?.routes)
             case (let f?, nil): pipeline.setFilter(f)
-            case (nil, let r?): pipeline.setRuntime(r)
+            case (nil, let r?): pipeline.setRuntime(r, routes: built?.routes)
             case (nil, nil): break
             }
+            if named { routingNote = nil }        // a note about restored routes stays until routes are published again
+        }
+        keepAnchors(nextAnchors)
+        if let built { pipeline.retire(built.retired) }
+        if let built, routesGiven {
+            // Build 66 reads its private forwarders from this file: kept in step so a rolled-back extension still has them.
+            do { try store.saveForwarders(built.routes.source?.legacyForwarders ?? []) }
+            catch { diagnostics.log(.warning, "split-dns", "The routes are in force, but the copy an earlier version reads could not be saved.") }
         }
         return nil
     }
@@ -680,11 +1096,87 @@ public final class ProxyRuntime: NSObject, NSXPCListenerDelegate, DNSProxyContro
         reply(try? JSONEncoder.iso.encode(out))
     }
 
+    // MARK: Version 7 (Phase 6 Batch C): the lookup tool
+
+    public let lookupGate = DiagnosticLookupGate()
+
+    public func lookup(_ request: Data, reply: @escaping (Data?) -> Void) {
+        nonisolated(unsafe) let reply = reply     // XPC reply blocks are called once, from any thread
+        func send(_ r: DiagnosticLookupResult) { reply(try? JSONEncoder.iso.encode(r)) }
+        guard let (r, name) = DiagnosticLookupRequest.validated(request) else {
+            // The id is echoed when it can be read, so the app can match the refusal to its request.
+            let id = request.count <= DiagnosticLookupRequest.maxEncodedBytes ? (try? JSONDecoder().decode(DiagnosticLookupRequest.self, from: request))?.id : nil
+            send(DiagnosticLookupResult(id: id ?? 0, status: .invalidRequest, qtype: 0)); return
+        }
+        switch lookupGate.admit(id: r.id) {
+        case .busy: send(DiagnosticLookupResult(id: r.id, status: .busy, qtype: r.qtype))
+        case .rateLimited(let after):
+            var out = DiagnosticLookupResult(id: r.id, status: .rateLimited, qtype: r.qtype)
+            out.retryAfterSeconds = max(1, Int(after.components.seconds) + (after.components.attoseconds > 0 ? 1 : 0))
+            send(out)
+        case .admitted:
+            let task = Task { [self] in
+                let out = await self.runLookup(r, name: name)
+                self.lookupGate.finish(id: r.id)
+                send(out)
+            }
+            lookupGate.attach(id: r.id, task: task)
+        }
+    }
+
+    public func cancelLookup(_ id: UInt64, reply: @escaping (Bool) -> Void) { reply(lookupGate.cancel(id: id)) }
+
+    // MARK: Version 7 (Phase 6 Batch D): query inspection
+
+    public func inspection(_ request: Data, reply: @escaping (Data?) -> Void) {
+        guard let r = QueryInspectionRequest.validated(request) else { reply(nil); return }
+        let i = pipeline.inspector
+        var out: QueryInspectionSnapshot
+        switch r.command {
+        case .start:
+            out = i.start()
+            // The capture belongs to the connection that asked; if that one has already closed, it ends at once (never orphaned).
+            if let s = out.session, !inspectionOwners.bind(NSXPCConnection.current().map(ObjectIdentifier.init), session: s) {
+                i.stop(session: s); out = i.snapshot()
+            }
+        case .stop: out = i.stop(); inspectionOwners.release()
+        case .clear: out = i.clear()
+        case .fetch: out = i.snapshot(session: r.session, generation: r.generation, after: r.after)
+        }
+        reply(try? JSONEncoder.iso.encode(out))
+    }
+
+    /// Resolves through the pipeline and describes what happened. The rule tester's account is added only when the policy that decided the
+    /// lookup is still the one in force (otherwise it could describe a different policy).
+    func runLookup(_ r: DiagnosticLookupRequest, name: [UInt8]) async -> DiagnosticLookupResult {
+        let before = lock.withLock { (generation, policyVersion, pipeline.currentEraGeneration()) }
+        let trace = LookupTrace(diagnostic: true, fresh: r.fresh)
+        let start = ContinuousClock.now
+        let reply = await pipeline.diagnosticResolve(Data(DiagnosticLookup.query(name: name, qtype: r.qtype)), trace: trace)
+        let took = ContinuousClock.now - start
+        if Task.isCancelled { return DiagnosticLookupResult(id: r.id, status: .cancelled, qtype: r.qtype) }
+        let c = took.components
+        var out = DiagnosticLookup.result(id: r.id, name: name, qtype: r.qtype, reply: reply, trace: trace.state,
+                                          micros: UInt64(clamping: c.seconds) &* 1_000_000 &+ UInt64(clamping: c.attoseconds / 1_000_000_000_000))
+        let answers = out.records.filter { $0.section == 0 && [1, 28, 5].contains($0.type) }.prefix(RuleInspectionRequest.maxAnswers)
+            .map { $0.type == 5 && $0.value.hasSuffix(".") ? String($0.value.dropLast()) : $0.value }
+        let after = lock.withLock { () -> (UInt64, UInt64, Int, RuleInspection?, String?) in
+            let changed = policyVersion != before.1
+            let rule: RuleInspection? = changed ? nil : pipeline.inspect(RuleInspectionRequest(name: String(decoding: name, as: UTF8.self), qtype: r.qtype, answers: Array(answers)))
+            return (generation, policyVersion, pipeline.currentEraGeneration(), rule, policyDigest)
+        }
+        out.fresh = r.fresh
+        out.resolverChanged = after.0 != before.0 || after.2 != before.2
+        out.policyChanged = after.1 != before.1
+        if var rule = after.3 { rule.policyVersion = after.1; rule.policyDigest = after.4; out.rule = rule }
+        return out
+    }
+
     // MARK: Version 2
 
     public func hello(clientVersion: Int, reply: @escaping (Data?) -> Void) {
         lock.lock(); let g = generation; lock.unlock()
-        reply(try? JSONEncoder.iso.encode(ProxyHello(extensionBuild: extensionBuild, processID: ProcessInfo.processInfo.processIdentifier, generation: g)))
+        reply(try? JSONEncoder.iso.encode(ProxyHello(extensionBuild: extensionBuild, processID: processID, generation: g)))
     }
 
     public func fetchStatus(reply: @escaping (Data?) -> Void) {
@@ -694,15 +1186,20 @@ public final class ProxyRuntime: NSObject, NSXPCListenerDelegate, DNSProxyContro
 
     public func statusReport() async -> ProxyStatusReport {
         // Everything that describes "now" is read in one critical section; only the awaits on the captured upstream follow it.
+        // P4-A04: the private domains and the exception terms are read inside it too. A commit swaps the version, the digests and the
+        // pipeline's policy under this same lock, so the report describes one policy version, never one version's identity with
+        // another's routes or exception ends (read after the awaits, they could come from a publication that landed meanwhile).
         let snap = lock.withLock { (g: generation, a: applied, closed: failClosedReason, progress: switchProgress, up: pipeline.currentUpstream(),
-                                    h: pipeline.upstreamHealth(), st: pipeline.stats(), era: pipeline.currentEra(), hist: pipeline.eraHistory(), pv: policyVersion, pd: policyDigest, rc: routeCheck) }
+                                    h: pipeline.upstreamHealth(), st: pipeline.stats(), tr: pipeline.sessionTraffic(), cs: pipeline.cacheSummary(), era: pipeline.currentEra(), hist: pipeline.eraHistory(), pv: policyVersion, pd: policyDigest, rc: routeCheck, sd: settingsDigest, rn: routingNote,
+                                    pdr: pipeline.privateDomainsReport(), terms: pipeline.exceptionTerms(), rh: pipeline.routeResolverHealth()) }
         let (g, a, h, st) = (snap.g, snap.a, snap.h, snap.st)
         let fb = await snap.up?.servingFromFallback() ?? false
-        var r = ProxyStatusReport(hello: ProxyHello(extensionBuild: extensionBuild, processID: ProcessInfo.processInfo.processIdentifier, generation: g),
+        var r = ProxyStatusReport(hello: ProxyHello(extensionBuild: extensionBuild, processID: processID, generation: g),
                                  applied: a, lastUpstreamSuccess: h.lastSuccess, lastUpstreamFailure: h.lastFailure,
                                  consecutiveFailures: h.consecutiveFailures, filteringEnabled: st.filteringEnabled,
                                  filterRules: st.filterRules, servingFromFallback: fb)
         r.failClosedReason = snap.closed
+        if snap.closed == Self.awaitingConfigurationReason { r.awaitingConfiguration = true }
         r.policyVersion = snap.pv       // what the extension itself holds: the app reports this, not what it asked for
         r.policyDigest = snap.pd
         r.consecutiveResolverErrors = h.consecutiveResolverErrors
@@ -710,10 +1207,17 @@ public final class ProxyRuntime: NSObject, NSXPCListenerDelegate, DNSProxyContro
         r.chain = await snap.up?.chainObservation()
         r.outcomes = QueryOutcomes(era: snap.era, transport: await snap.up?.transportSnapshot())
         r.session = QueryOutcomes(st)
+        r.session?.traffic = snap.tr
+        r.cache = snap.cs
+        r.inspection = pipeline.inspector.status()
         r.history = snap.hist.map(ResolverEraOutcomes.init)
         r.switching = snap.progress
         r.routeCheck = snap.rc
-        r.privateDomains = pipeline.privateDomainsReport()
+        r.privateDomains = snap.pdr
+        r.settingsDigest = snap.sd
+        r.routingNote = snap.rn
+        r.exceptionTerms = snap.terms
+        r.routeResolvers = snap.rh.isEmpty ? nil : snap.rh
         r.events = diagnostics.recent(80)
         return r
     }

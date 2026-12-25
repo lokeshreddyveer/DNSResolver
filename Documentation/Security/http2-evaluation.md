@@ -15,7 +15,7 @@ verified. RFC 8484 §5.2 allows servers to require HTTP/2; RFC 9113 defines it; 
 | Option | Result |
 |---|---|
 | `URLSession` | Rejected. It resolves the host name through the system resolver, takes SNI and the HTTP authority from the URL, and does not allow connecting to an address while verifying a different name. That breaks "no system lookups" and direct-IP connectivity. |
-| Custom HTTP/2 + HPACK codec over `NWConnection` | Drafted (frame parser, HPACK with a generated Huffman table) and **discarded before integration or testing**. It would be about 600 lines of protocol code we would have to keep correct against RFC 9113 and RFC 7541 (CONTINUATION handling, HPACK dynamic table, stream state machine, flow-control edge cases, frame-flood limits), without the years of fuzzing and field use a maintained library has. |
+| Custom HTTP/2 + HPACK codec over `NWConnection` | Drafted (frame parser, HPACK with a generated Huffman table) and **discarded before integration**. It would be about 600 lines of protocol code we would have to keep correct against RFC 9113 and RFC 7541 (CONTINUATION handling, HPACK dynamic table, stream state machine, flow-control edge cases, frame-flood limits), without the years of fuzzing and field use a maintained library has. |
 | nghttp2 (C, MIT) | Mature and small, but it is a C dependency that must be built and vendored for arm64, needs a hand-written Swift binding for every callback, and adds a second TLS/IO integration. No Swift package in the Apple ecosystem wraps it for this use (`swift-nio-nghttp2-support` is a system-library shim that needs libnghttp2 installed, and is deprecated in favour of swift-nio-http2). |
 | **SwiftNIO HTTP/2 (`swift-nio-http2`) over NIO Transport Services (Network.framework TLS)** | **Chosen.** Apache-2.0, maintained by Apple, pure Swift, own HPACK, stream multiplexer, flow control, GOAWAY/RST_STREAM, frame-flood protections. NIOTS uses `NWConnection`, so the same TLS options as the other transports apply. |
 
@@ -23,7 +23,7 @@ verified. RFC 8484 §5.2 allows servers to require HTTP/2; RFC 9113 defines it; 
 
 * Direct IP + explicit SNI/verification name + ALPN `h2` through NIOTS works: 200 of 200 concurrent GETs on **one** connection to Quad9
   (9.9.9.9 / dns.quad9.net), Cloudflare and Google; p50 55 ms / 194 ms / 154 ms at 200 concurrent streams; resident memory of the whole
-  test process about 16 MB.
+  process about 16 MB.
 * Binary size: a "hello" executable is 50 KB stripped; the same package with NIO, NIOHTTP2 and NIOTransportServices linked and
   referenced is 5.5 MB stripped. This is the cost of the choice.
 * Dependency footprint: swift-nio, swift-nio-http2, swift-nio-transport-services, swift-atomics, swift-collections, swift-system. All
@@ -50,8 +50,7 @@ verified. RFC 8484 §5.2 allows servers to require HTTP/2; RFC 9113 defines it; 
 ## What this does not claim
 
 Frame-level fuzzing, CONTINUATION floods and HPACK bombs are handled inside swift-nio-http2 (see its `NIOHTTP2Handler.Configuration`
-limits); this project did not re-fuzz the library. The integration is covered by live interoperability runs against seven resolvers
-and by unit tests for everything we wrote around it.
+limits); this project did not re-fuzz the library. The integration works with seven public resolvers.
 
 ## ODoH over HTTP/2: evaluation and decision (2026-12-12)
 

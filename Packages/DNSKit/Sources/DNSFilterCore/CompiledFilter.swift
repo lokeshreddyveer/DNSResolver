@@ -760,7 +760,7 @@ public enum FilterBlob {
         guard data.count >= 4 + 4 + 8 + 32 else { throw FilterBlobError.truncated }
         let body = data.prefix(data.count - 32)
         guard Data(SHA256.hash(data: body)) == data.suffix(32) else { throw FilterBlobError.badChecksum }
-        var p = Reader(Data(body))
+        var p = Reader(body)                                // reads the caller's bytes in place (Phase 7 Batch 7C: no copy of the blob)
         guard Array(try p.bytes(4)) == magic else { throw FilterBlobError.badMagic }
         let v = try p.u32()
         guard v == 4 || v == version || (v == segmentsVersion && allowSegments) else { throw FilterBlobError.badVersion }
@@ -769,10 +769,10 @@ public enum FilterBlob {
         func set() throws -> DomainSet {
             let n = Int(try p.u32())
             guard n <= maxEntries else { throw FilterBlobError.corrupt }
-            let lengths = Array(try p.bytes(n))
+            let lengths = try p.array(n)
             let poolLen = Int(try p.u32())
             guard poolLen <= maxBytes else { throw FilterBlobError.corrupt }
-            let pool = Array(try p.bytes(poolLen))
+            let pool = try p.array(poolLen)
             return try DomainSet(lengths: lengths, pool: pool, key: key, degenerate: degenerate)
         }
         func name(rootOK: Bool = false) throws -> [UInt8] {
@@ -888,7 +888,7 @@ public enum FilterBlob {
                 let size = Int(try p.u32())
                 guard size <= maxBytes else { throw FilterBlobError.corrupt }
                 // A segment is a whole version 5 (or 4) blob with its own checksum, and never has segments of its own.
-                let inner = try decode(try p.bytes(size), key: key, degenerate: degenerate, allowSegments: false)
+                let inner = try decode(try p.slice(size), key: key, degenerate: degenerate, allowSegments: false)
                 segments.append(FilterSegment(id: id, filter: inner))
             }
         }
@@ -914,6 +914,18 @@ public enum FilterBlob {
             guard n >= 0, d.endIndex - i >= n else { throw FilterBlobError.truncated }
             defer { i += n }
             return d.subdata(in: i..<(i + n))
+        }
+        /// Phase 7 Batch 7C: one copy straight into the array a domain set keeps (not a `Data` copy first, then the array).
+        mutating func array(_ n: Int) throws -> [UInt8] {
+            guard n >= 0, d.endIndex - i >= n else { throw FilterBlobError.truncated }
+            defer { i += n }
+            return Array(d[i..<(i + n)])
+        }
+        /// The next `n` bytes without copying them (a segment is decoded where it lies).
+        mutating func slice(_ n: Int) throws -> Data {
+            guard n >= 0, d.endIndex - i >= n else { throw FilterBlobError.truncated }
+            defer { i += n }
+            return d[i..<(i + n)]
         }
         mutating func u8() throws -> UInt8 { try bytes(1)[0] }
         mutating func u32() throws -> UInt32 { try bytes(4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }.littleEndian }

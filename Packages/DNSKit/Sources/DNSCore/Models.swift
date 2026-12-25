@@ -178,3 +178,9 @@ public enum ProtectionMode: String, Codable, Sendable, CaseIterable, Identifiabl
         }
     }
 }
+
+extension JSONEncoder {
+    /// Keys in sorted order: settings that are the same encode to the same bytes in every process (dictionary order varies between
+    /// launches), so an unchanged configuration is recognised as unchanged and not saved or published again (Phase 7 Batch 7D).
+    public static var sorted: JSONEncoder { let e = JSONEncoder(); e.outputFormatting = .sortedKeys; return e }
+}

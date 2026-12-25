@@ -179,6 +179,8 @@ public final class EraRef: @unchecked Sendable {
     var ended: Date?
     var stats = DNSProxyStats()
     var window = MinuteWindow()
+    /// Phase 6 Batch A: this activation's histograms, answer classes, RCODEs and EDE codes.
+    var traffic = TrafficDetail()
     init(generation: Int, name: String) { self.generation = generation; self.name = name; started = Date(); stats.since = started; stats.upstream = name }
 }
 
@@ -189,14 +191,22 @@ public struct ResolverEra: Codable, Sendable, Equatable {
     public var started: Date
     public var ended: Date?
     public var stats: DNSProxyStats
+    /// Phase 6 Batch A (nil from an older extension).
+    public var traffic: TrafficSummary? = nil
 }
 
-struct QueryTicket: Sendable { let era: EraRef; let seq: Int }
+struct QueryTicket: Sendable {
+    let era: EraRef; let seq: Int
+    /// Phase 6 Batch C: set for a diagnostic lookup, whose outcome is observed here and never counted (`StatsCounter` skips the ticket).
+    /// Batch D: also set for an app's query while query inspection runs; that trace is not `diagnostic`, so the query counts as usual.
+    var trace: LookupTrace? = nil
+}
 
 final class StatsCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var s = DNSProxyStats()                 // the session: since the proxy started (or since filtering was switched on)
     private var sessionWindow = MinuteWindow()
+    private var sessionTraffic = TrafficDetail()
     private var current = EraRef(generation: 0, name: "")
     private var history: [EraRef] = []              // finished activations, oldest first, at most `maxHistory`
     static let maxHistory = 8
@@ -204,13 +214,13 @@ final class StatsCounter: @unchecked Sendable {
 
     private var resetSeq = 0
     /// The resolver activation a query started under, and the statistics-reset count at that moment.
-    func ticket(_ era: EraRef) -> QueryTicket { lock.lock(); defer { lock.unlock() }; return QueryTicket(era: era, seq: resetSeq) }
+    func ticket(_ era: EraRef, trace: LookupTrace? = nil) -> QueryTicket { lock.lock(); defer { lock.unlock() }; return QueryTicket(era: era, seq: resetSeq, trace: trace) }
 
     /// Applies `f` to the session and to the ticket's era (the current one when there is no ticket). A query that began before a
     /// statistics reset is not counted afterwards: its start was wiped, so counting its end would put failures above totals.
     func bump(_ t: QueryTicket? = nil, _ f: (inout DNSProxyStats) -> Void) {
         lock.lock()
-        if let t, t.seq != resetSeq { lock.unlock(); return }
+        if let t, t.seq != resetSeq || t.trace?.diagnostic == true { lock.unlock(); return }
         let era: EraRef? = t?.era
         let before = s
         f(&s)
@@ -223,6 +233,32 @@ final class StatsCounter: @unchecked Sendable {
         e.window.add(total: eo.total, failed: eo.failed, resolverErrors: eo.resolverErrors)
         lock.unlock()
     }
+    /// Phase 6 Batch A: `bump` and the traffic numbers in one critical section (an answer's outcome and its latency, class and RCODE).
+    /// The traffic numbers are changed in place: no array is copied per lookup.
+    func bump(_ t: QueryTicket?, _ f: (inout DNSProxyStats) -> Void, traffic g: (inout TrafficDetail) -> Void) {
+        lock.lock()
+        if let t, t.seq != resetSeq || t.trace?.diagnostic == true { lock.unlock(); return }
+        let before = s
+        f(&s)
+        let o = Self.resolverOutcomes(from: before, to: s)
+        sessionWindow.add(total: o.total, failed: o.failed, resolverErrors: o.resolverErrors)
+        let e = t?.era ?? current
+        let ebefore = e.stats
+        f(&e.stats)
+        let eo = Self.resolverOutcomes(from: ebefore, to: e.stats)
+        e.window.add(total: eo.total, failed: eo.failed, resolverErrors: eo.resolverErrors)
+        g(&sessionTraffic); g(&e.traffic)
+        lock.unlock()
+    }
+    /// Phase 6 Batch A: the traffic numbers alone (an exchange's latency and EDE codes, a cache miss), under the same rules: the
+    /// ticket's activation, and nothing from a lookup that began before a Reset.
+    func traffic(_ t: QueryTicket?, _ g: (inout TrafficDetail) -> Void) {
+        lock.lock(); defer { lock.unlock() }
+        if let t, t.seq != resetSeq || t.trace?.diagnostic == true { return }
+        g(&sessionTraffic)
+        g(&(t?.era ?? current).traffic)
+    }
+    func sessionTrafficSummary() -> TrafficSummary { lock.lock(); defer { lock.unlock() }; return sessionTraffic.summary }
     /// What a change in the counters means for the recent-failure rate. The denominator is the lookups that depended on the resolver
     /// (answered by it, or failed), counted when they finish: answers served from the cache or by a local rule say nothing about its
     /// health. `failed` is what the transport could not complete; a SERVFAIL or REFUSED the resolver itself returned is a sound
@@ -263,7 +299,7 @@ final class StatsCounter: @unchecked Sendable {
         var st = e.stats
         let w = e.window.sums
         st.recentTotal = w.total; st.recentFailed = w.failed; st.recentResolverErrors = w.resolverErrors
-        return ResolverEra(generation: e.generation, name: e.name, started: e.started, ended: e.ended, stats: st)
+        return ResolverEra(generation: e.generation, name: e.name, started: e.started, ended: e.ended, stats: st, traffic: e.traffic.summary)
     }
     func currentEraView() -> ResolverEra { lock.lock(); defer { lock.unlock() }; return view(current) }
     func historyViews() -> [ResolverEra] { lock.lock(); defer { lock.unlock() }; return history.map(view) }
@@ -272,11 +308,11 @@ final class StatsCounter: @unchecked Sendable {
         lock.lock()
         resetSeq += 1
         let keep = s; s = DNSProxyStats(); s.filterRules = keep.filterRules; s.filterBuilt = keep.filterBuilt
-        s.filteringEnabled = keep.filteringEnabled; s.upstream = keep.upstream; sessionWindow = MinuteWindow()
+        s.filteringEnabled = keep.filteringEnabled; s.upstream = keep.upstream; sessionWindow = MinuteWindow(); sessionTraffic = TrafficDetail()
         let c = current
         c.stats = DNSProxyStats(); c.stats.since = Date(); c.stats.upstream = c.name
         c.stats.filterRules = keep.filterRules; c.stats.filterBuilt = keep.filterBuilt; c.stats.filteringEnabled = keep.filteringEnabled
-        c.window = MinuteWindow()
+        c.window = MinuteWindow(); c.traffic = TrafficDetail()
         lock.unlock()
     }
 }

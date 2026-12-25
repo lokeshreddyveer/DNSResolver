@@ -24,11 +24,14 @@ let package = Package(
     targets: [
         .target(name: "DNSCore"),
         .target(name: "DNSProviders", dependencies: ["DNSCore"]),
-        .target(name: "DNSDiagnostics", dependencies: ["DNSCore", "DNSProxyCore"]),
+        .target(name: "DNSDiagnostics", dependencies: ["DNSCore", "DNSProxyCore", "DNSFilterCore"]),
         .target(name: "Persistence", dependencies: ["DNSCore", "DNSFilterCore"]),
         .target(name: "DesignSystem", dependencies: ["DNSCore"]),
-        .target(name: "PlatformMacOS", dependencies: ["DNSCore", "DNSProxyCore", "DNSFilterCore"]),
-        .target(name: "DNSFilterCore"),
+        .target(name: "PlatformMacOS", dependencies: ["DNSCore", "DNSProxyCore", "DNSFilterCore", "Persistence"]),
+        // Phase 4: domain routes name encrypted resolvers. The Public Suffix List (MPL-2.0 data, THIRD-PARTY-NOTICES.md) ships with it,
+        // so the extension checks exceptions against it as well as the app.
+        .target(name: "DNSFilterCore", dependencies: ["DNSCore"],
+                resources: [.copy("Resources/public_suffix_list.dat.lzfse"), .copy("Resources/PublicSuffixList-MPL-2.0.txt")]),
         .target(name: "DNSProxyCore", dependencies: [
             "DNSCore", "DNSFilterCore",
             .product(name: "NIOCore", package: "swift-nio"),

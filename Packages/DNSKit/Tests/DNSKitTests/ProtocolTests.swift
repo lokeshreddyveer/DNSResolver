@@ -184,7 +184,7 @@ struct TransportModelTests {
         for e in endpoints {
             let c = try #require(DNSProxyConfiguration(profile: DNSProfile(name: "t", endpoint: e)))
             #expect(c.transport == e.transport)
-            let back = try #require(DNSProxyConfiguration(providerConfiguration: c.providerConfiguration))
+            let back = try #require(DNSProxyConfiguration(providerConfiguration: c.legacyProviderConfiguration))
             #expect(back == c)
         }
         // DNSCrypt is refused by the encrypted-only policy until certificate discovery is verified over an encrypted channel.

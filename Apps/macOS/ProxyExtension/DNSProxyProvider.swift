@@ -47,6 +47,7 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
 
     override func stopProxy(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         runtime.stop()
+        Self.tcp.closeAll()
         log.notice("proxy stopped")
         completionHandler()
         ProxyLifecycle.post(ProxyLifecycle.stopped)
@@ -95,32 +96,62 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
 
     // MARK: TCP
 
+    /// Phase 5 (P5-04): local DNS-over-TCP connections are bounded in number, shared fairly between source apps, and closed when
+    /// they stop making progress (`TCPIngress`). A refused connection is opened and closed at once, never handed back to the system.
+    private static let tcp = TCPIngress()
+
     private func serve(_ flow: NEAppProxyTCPFlow) {
-        let box = FlowBox(flow)
+        let client = TCPIngress.clientKey(signingIdentifier: flow.metaData.sourceAppSigningIdentifier,
+                                          uniqueIdentifier: flow.metaData.sourceAppUniqueIdentifier)
+        let stream = TCPFlowStream(flow)
         let pipeline = runtime.pipeline
         flow.open(withLocalFlowEndpoint: nil) { error in
             if let error { flow.closeReadWithError(error); flow.closeWriteWithError(error); return }
-            Self.pump(box, pipeline, FramerBox())
+            Task { await Self.tcp.serve(stream, client: client) { await pipeline.resolve($0) } }
+        }
+    }
+}
+
+/// `NEAppProxyTCPFlow` as a `DNSStreamFlow`. `close()` ends a read or write still waiting for its completion, so a connection the
+/// governor closes never leaves a suspended task behind, whether or not the system calls the completion afterwards.
+private final class TCPFlowStream: DNSStreamFlow, @unchecked Sendable {
+    private let flow: NEAppProxyTCPFlow
+    private let lock = NSLock()
+    private var waiting: CheckedContinuation<Data?, Error>?
+    private var writing: CheckedContinuation<Void, Error>?
+    private var closed = false
+    init(_ flow: NEAppProxyTCPFlow) { self.flow = flow }
+
+    func readChunk() async throws -> Data? {
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Data?, Error>) in
+            let ok: Bool = lock.withLock { if closed { return false }; waiting = c; return true }
+            guard ok else { c.resume(throwing: DNSProxyError.closed); return }
+            flow.readData { [self] data, error in
+                guard let c = lock.withLock({ () -> CheckedContinuation<Data?, Error>? in defer { waiting = nil }; return waiting }) else { return }
+                if let error { c.resume(throwing: error) } else { c.resume(returning: data) }
+            }
         }
     }
 
-    private static func pump(_ box: FlowBox<NEAppProxyTCPFlow>, _ pipeline: DNSFilterPipeline, _ framer: FramerBox) {
-        box.flow.readData { data, error in
-            guard error == nil, let data, !data.isEmpty else {
-                box.flow.closeReadWithError(error); box.flow.closeWriteWithError(error); return
-            }
-            let messages = framer.append(data)
-            Task {
-                for q in messages {
-                    // A reply too long for the 2-byte length is never written: the client gets SERVFAIL instead (P1-A01).
-                    if let reply = await pipeline.resolve(q),
-                       let framed = TCPFramer.frame(reply) ?? DNSWire.servfail(query: [UInt8](q)).flatMap({ TCPFramer.frame(Data($0)) }) {
-                        try? await box.flow.write(framed)
-                    }
-                }
-                pump(box, pipeline, framer)
+    func write(_ data: Data) async throws {
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            let ok: Bool = lock.withLock { if closed { return false }; writing = c; return true }
+            guard ok else { c.resume(throwing: DNSProxyError.closed); return }
+            flow.write(data) { [self] error in
+                guard let c = lock.withLock({ () -> CheckedContinuation<Void, Error>? in defer { writing = nil }; return writing }) else { return }
+                if let error { c.resume(throwing: error) } else { c.resume() }
             }
         }
+    }
+
+    func close() {
+        let (r, w, first): (CheckedContinuation<Data?, Error>?, CheckedContinuation<Void, Error>?, Bool) = lock.withLock {
+            defer { waiting = nil; writing = nil; closed = true }
+            return (waiting, writing, !closed)
+        }
+        r?.resume(throwing: DNSProxyError.closed)
+        w?.resume(throwing: DNSProxyError.closed)
+        if first { flow.closeReadWithError(nil); flow.closeWriteWithError(nil) }
     }
 }
 
@@ -133,10 +164,5 @@ private final class FlowBox<F: AnyObject>: @unchecked Sendable {
 private final class ItemsBox: @unchecked Sendable {
     let items: [(Data, NWEndpoint)]
     init(_ i: [(Data, NWEndpoint)]) { items = i }
-}
-
-private final class FramerBox: @unchecked Sendable {
-    private var framer = TCPFramer()
-    func append(_ d: Data) -> [Data] { framer.append(d) }
 }
 

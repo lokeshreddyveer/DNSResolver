@@ -52,6 +52,11 @@ public struct ProviderVariant: Identifiable, Hashable, Sendable {
     public var odohTarget: String? = nil
     /// Verified IPs of the ODoH target (the proxy never resolves names itself).
     public var odohAddresses: [String] = []
+    /// Set when this choice is a resolver location of the provider rather than a filtering tier (for example "Mumbai").
+    public var location: String? = nil
+    /// Transports that answered correctly on every published address in the live check recorded in the provider's facts.
+    /// Nil for providers recorded before Batch E, which were checked against documentation only.
+    public var verifiedTransports: [DNSTransport]? = nil
 
     public var isFiltering: Bool { !filters.isEmpty }
 
@@ -83,6 +88,27 @@ public struct DNSProvider: Identifiable, Hashable, Sendable {
     /// Providers like NextDNS need a personal configuration ID (6 hex characters).
     public let requiresConfigurationID: Bool
     public let variants: [ProviderVariant]
+    /// Operator, location, retention and maturity, for providers added from Batch E on; nil for the earlier ones.
+    public var facts: ProviderFacts? = nil
+
+    /// The name as an accessibility label. A dot between letters or digits ("DNS.SB") is read as "dot", so the name is not taken
+    /// for a host or file name; the visible name is unchanged.
+    public var spokenName: String { Self.spoken(name) }
+
+    /// `name` as it is read aloud: a dot between letters or digits becomes " dot ". For names built from a provider's, such as a
+    /// benchmark row ("DNS.SB · DoT").
+    public static func spoken(_ name: String) -> String {
+        let c = Array(name)
+        var out = ""
+        for (i, ch) in c.enumerated() {
+            if ch == ".", i > 0, i < c.count - 1, c[i - 1].isLetter || c[i - 1].isNumber, c[i + 1].isLetter || c[i + 1].isNumber {
+                out += " dot "
+            } else {
+                out.append(ch)
+            }
+        }
+        return out
+    }
 }
 
 /// A provider tier as offered in one mode.
@@ -92,6 +118,8 @@ public struct CatalogEntry: Identifiable, Hashable, Sendable {
     public let transports: [DNSTransport]
     public var id: String { "\(provider.id).\(variant.id)" }
     public var name: String { variant.name == provider.name ? provider.name : "\(provider.name) · \(variant.name)" }
+    /// `name` as it is read aloud (`DNSProvider.spoken`).
+    public var spokenName: String { DNSProvider.spoken(name) }
 }
 
 public enum ProviderCatalog {
@@ -113,7 +141,9 @@ public enum ProviderCatalog {
         return .encrypted
     }
 
-    public static let all: [DNSProvider] = [cloudflare, cloudflareFamilies, google, quad9, adGuard, nextDNS, controlD, openDNS, cleanBrowsing]
+    public static let all: [DNSProvider] = [cloudflare, cloudflareFamilies, google, quad9, adGuard, nextDNS, controlD, openDNS, cleanBrowsing,
+                                            // Batch E, European and Swiss (RegionalProviders.swift); appended so existing order is kept.
+                                            digitaleGesellschaft, uncensoredDNS, ffmuc, dns4eu, dnssb]
 
     public static func provider(id: String) -> DNSProvider? { all.first { $0.id == id } }
 

@@ -6,6 +6,8 @@ import SwiftUI
 struct MenuBarView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openWindow) private var openWindow
+    /// Phase 7 Batch 7B: whether this panel is open on screen.
+    @State private var panelVisible = false
 
     var body: some View {
         let p = model.presentation
@@ -55,6 +57,10 @@ struct MenuBarView: View {
         .font(.system(size: 13))
         .padding(14).frame(width: 290)
         .background { CinematicBackdrop(tone: p.tone) }
+        .background(WindowVisibilityReader(visible: $panelVisible))
+        // Phase 7 Batch 7B: nothing refreshes the status while no window is visible, so the panel reads it once each time it opens
+        // (the same verified refresh the Overview makes), never while it is closed.
+        .task(id: panelVisible) { if panelVisible { await model.refreshProxyReport() } }
         .preferredColorScheme(.dark)
     }
 

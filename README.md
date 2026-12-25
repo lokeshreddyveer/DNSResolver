@@ -4,9 +4,13 @@ A lightweight, native macOS encrypted DNS resolver with advanced local filtering
 compatibility.
 
 DNS Resolver sends the Mac's DNS lookups to an encrypted resolver that you choose, over DNS-over-HTTPS, DNS-over-TLS,
-DNS-over-QUIC, DNS-over-HTTP/3 or Oblivious DoH. It can also filter lookups locally with your own rules and blocklists. Plain
-DNS is never used as a transport or as a fallback: if the chosen resolver cannot be reached, lookups fail instead of going
-somewhere else.
+DNS-over-QUIC, DNS-over-HTTP/3 or Oblivious DoH. It can also filter lookups locally with your own rules and blocklists. The
+app never uses plain DNS as a transport or as a fallback: if the chosen resolver can't be reached, its lookups fail instead of
+going somewhere else.
+
+It is not leak-proof. While macOS starts, replaces or restarts the DNS proxy extension, the system can send lookups to the
+network's DNS unencrypted for a moment (measured at about a quarter of a second when the extension is replaced). macOS offers no
+way for a DNS proxy to prevent that. See [What macOS does not let this app enforce](Documentation/Security/strict-encrypted-dns.md#what-macos-does-not-let-this-app-enforce).
 
 ## Features
 
@@ -49,18 +53,19 @@ somewhere else.
 | `Apps/macOS/ProxyExtension` | The DNS proxy system extension |
 | `Packages/DNSKit` | Swift package with the engine: `DNSCore` (models, validation, strict policy, state machine), `DNSProviders` (catalogue), `DNSFilterCore` (rules, compiler, list updates), `DNSProxyCore` (encrypted clients, cache, pipeline, XPC runtime), `DNSDiagnostics`, `Persistence`, `DesignSystem`, `PlatformMacOS` |
 | `Configuration` | Entitlements and build settings |
-| `Scripts` | Test, versioning, signing and packaging scripts |
-| `Documentation` | Protocols, filtering syntax, security notes, architecture decisions and the roadmap |
+| `Scripts` | Versioning, signing and packaging scripts |
+| `Documentation` | Protocols, filtering syntax, security notes and architecture decisions |
 
 `project.yml` ([XcodeGen](https://github.com/yonaskolb/XcodeGen)) generates the Xcode project. The extension's build number
 follows its own inputs (`Scripts/extension-version.sh`), so a UI-only release does not replace the running extension.
 
 Third-party dependencies are Apple's Swift packages only: SwiftNIO, SwiftNIO HTTP/2, SwiftNIO Transport Services, Swift
-Atomics, Swift Collections and Swift System (all Apache-2.0), pinned in `Packages/DNSKit/Package.resolved`.
+Atomics, Swift Collections and Swift System, pinned in `Packages/DNSKit/Package.resolved`. Their licences and notices, and those
+of the Public Suffix List the app ships, are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Building
 
-**Requirements:** macOS 15 or later, Xcode with Swift 6 (developed with Xcode 27.2), and XcodeGen (`brew install xcodegen`).
+**Requirements:** macOS 15 or later, Xcode with Swift 6 (developed with Xcode 27.3), and XcodeGen (`brew install xcodegen`).
 
 ```sh
 xcodegen generate
@@ -88,27 +93,24 @@ SIGN_IDENTITY=<identity> Scripts/make-dmg.sh "<path to DNS Resolver.app>" <outpu
 `Scripts/dev-notarized-install.sh stage` builds, signs, notarizes (`NOTARY_PROFILE`, a `notarytool` keychain profile) and
 verifies a copy; `install` is a separate step that keeps the previous app for rollback.
 
-## Testing
-
-```sh
-Scripts/test-package.sh     # package tests, with bounded parallelism (the timing tests need it)
-xcodebuild test -project DNSResolver.xcodeproj -scheme DNSResolver -only-testing:DNSResolverUITests   # UI tests, simulated engine
-```
-
-Tests that talk to public resolvers are opt-in, for example `DNS_LIVE_PROTOCOLS=1 swift test --filter LiveProtocolTests`.
-They never run by default.
-
 ## Installation
 
-No signed release is published yet. Releases will be a notarized Developer ID disk image (not the Mac App Store). To try the
-app now, build it from source as described above.
+Download the disk image from [Releases](https://github.com/lokeshreddyveer/DNSResolver/releases), open it and drag DNS Resolver
+to Applications. It is signed with a Developer ID and notarized by Apple. It is free: no account, subscription, activation or
+advertising. Guide and support: [reddyapps.app/apps/dns-resolver](https://reddyapps.app/apps/dns-resolver).
 
-## Contributing and security
+## Feedback and security
 
-- [Contributing](CONTRIBUTING.md)
+- Bug reports and suggestions: support@reddyapps.app. Leave out resolver addresses and private profile identifiers.
 - [Security policy](SECURITY.md): please report vulnerabilities privately.
 - [Changelog](CHANGELOG.md)
+- Pull requests are not accepted: see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+DNS Resolver is free to use and its source is public so that it can be read and audited, but it is not open source.
+Copyright © 2026 Lokesh Reddy Veerabhadra (Reddy Apps). All rights reserved. See [LICENSE](LICENSE) for what you may do; anything
+else, including redistribution and commercial reuse, needs permission.
+
+The Build 66 snapshot of this repository (tag `build-66`) was published under the Apache License, Version 2.0, and stays under
+it for anyone who has it. Later versions are under [LICENSE](LICENSE). Third-party components keep their own licences.

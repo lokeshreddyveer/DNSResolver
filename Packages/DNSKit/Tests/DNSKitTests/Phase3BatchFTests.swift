@@ -157,6 +157,6 @@ import DNSCore
         json["chain"] = nil
         let fromOld = try JSONDecoder.iso.decode(ProxyStatusReport.self, from: try JSONSerialization.data(withJSONObject: json))
         #expect(fromOld.chain == nil)
-        #expect(ProxyControl.protocolVersion == 5)
+        #expect(ProxyControl.protocolVersion == 7, "7 since Phase 6 (the lookup tool); the chain field is unchanged")
     }
 }

@@ -176,6 +176,14 @@ extension DNSWire {
             case 6:
                 guard let (m, a) = one(start), let (rn, c) = one(a), c + 20 == end else { return nil }
                 data = m + rn + Array(r[c..<end])
+            case 33:
+                // Phase 5 Batch D: SRV and SVCB/HTTPS targets must not be compressed (RFC 2782, RFC 9460 §2.2), but the shape check
+                // accepts one that is; it is written out in full here so it never points into the wrong message.
+                guard rec.rdataLength >= 7, let (w, next) = one(start + 6), next == end else { return nil }
+                data = Array(r[start..<(start + 6)]) + w
+            case 64, 65:
+                guard rec.rdataLength >= 3, let (w, next) = one(start + 2) else { return nil }
+                data = Array(r[start..<(start + 2)]) + w + Array(r[next..<end])
             default:
                 data = Array(r[start..<end])          // RFC 3597 §4: other types never carry compressed names
             }

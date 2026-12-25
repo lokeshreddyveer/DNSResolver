@@ -105,8 +105,13 @@ public struct DNSProxyConfiguration: Codable, Equatable, Sendable {
         return SHA256.hash(data: Data(framed.joined(separator: "|").utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Eight hex characters of `identity`: enough to correlate log lines, too little to recover or look up a profile.
-    public var logIdentity: String { String(identity.prefix(8)) }
+    /// Eight hex characters that tell resolvers apart in the log of one run of this process. Keyed with a random secret made at
+    /// start and never stored or logged: a plain prefix of `identity` could be matched by hashing every candidate, and the identifier
+    /// space of a hosted provider's profiles is small enough to try in minutes (P7F, December 2026).
+    public var logIdentity: String {
+        HMAC<SHA256>.authenticationCode(for: Data(identity.utf8), using: Self.logKey).prefix(4).map { String(format: "%02x", $0) }.joined()
+    }
+    private static let logKey = SymmetricKey(size: .bits256)
 
     // MARK: Validation (one rule set for the UI, persistence, the native provider, XPC and the factory)
 
@@ -203,8 +208,10 @@ public struct DNSProxyConfiguration: Codable, Equatable, Sendable {
     }
 
     // NEDNSProxyProviderProtocol.providerConfiguration must hold property-list values.
-    private static let key = "proxyConfiguration"
-    public var providerConfiguration: [String: Any] {
+    static let key = "proxyConfiguration"
+    /// The whole resolver in the form Build 74 and earlier gave macOS. It is never given to macOS now (P5-15:
+    /// `SystemProxyConfiguration`); it exists to read a configuration an older build saved and to test that upgrade.
+    public var legacyProviderConfiguration: [String: Any] {
         guard let data = try? JSONEncoder().encode(self) else { return [:] }
         return [Self.key: data]
     }
@@ -240,5 +247,34 @@ public struct DNSProxyConfiguration: Codable, Equatable, Sendable {
             if let sub = v as? [String: Any], let d = find(key, in: sub, depth: depth + 1) { return d }
         }
         return nil
+    }
+}
+
+/// What the app gives macOS as the DNS proxy's saved configuration (P5-15).
+///
+/// NetworkExtension keeps it in `/Library/Preferences/com.apple.networkextension.plist`, which every local account can read. So it
+/// carries no resolver at all: only the values on `allowedKeys`, none of them identifying. The full configuration lives in the
+/// extension's root-only store (`upstream.json`), written only after the app's verified switch over the authenticated control
+/// channel. A start with no saved resolver waits, refusing lookups, until the app applies one.
+public enum SystemProxyConfiguration {
+    public static let formatKey = "format"
+    /// 2: no resolver in the system's copy. Build 74 and earlier wrote the whole resolver under `proxyConfiguration`.
+    public static let format = 2
+    /// The explicit allowlist. Anything else in a saved configuration is removed, whatever it is.
+    public static let allowedKeys: Set<String> = [formatKey]
+    /// The name macOS shows for the configuration; a custom profile's own name can identify its owner.
+    public static let description = "DNS Resolver"
+
+    /// The values to save: built from the allowlist, so nothing outside it can be passed even by mistake.
+    public static var values: [String: Any] { allowlisted([formatKey: format]) }
+
+    public static func allowlisted(_ d: [String: Any]) -> [String: Any] { d.filter { allowedKeys.contains($0.key) } }
+
+    /// True when a saved configuration holds anything outside the allowlist, or carries another name (one saved by Build 74 or
+    /// earlier holds the whole resolver, path and profile ID included).
+    public static func needsMinimizing(_ saved: [String: Any]?, savedDescription: String?) -> Bool {
+        if let saved, !Set(saved.keys).isSubset(of: allowedKeys) { return true }
+        if let savedDescription, savedDescription != description { return true }
+        return false
     }
 }

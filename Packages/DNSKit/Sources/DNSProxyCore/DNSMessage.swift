@@ -37,17 +37,24 @@ public struct TCPFramer: Sendable {
     private var buffer = Data()
     public init() {}
 
+    /// The complete messages `chunk` finishes, in order; an incomplete one stays buffered (at most one, so at most 65,537 bytes).
+    /// Phase 5 (P5-04): the remainder is copied once per call, not once per message, so a chunk of many small pipelined messages costs
+    /// time in proportion to its length.
     public mutating func append(_ chunk: Data) -> [Data] {
         buffer.append(chunk)
         var out: [Data] = []
-        while buffer.count >= 2 {
-            let n = Int(buffer[buffer.startIndex]) << 8 | Int(buffer[buffer.startIndex + 1])
-            guard buffer.count >= 2 + n else { break }
-            out.append(Data(buffer.dropFirst(2).prefix(n)))
-            buffer = Data(buffer.dropFirst(2 + n))
+        var i = buffer.startIndex
+        while buffer.endIndex - i >= 2 {
+            let n = Int(buffer[i]) << 8 | Int(buffer[i + 1])
+            guard buffer.endIndex - i >= 2 + n else { break }
+            out.append(Data(buffer[(i + 2)..<(i + 2 + n)]))
+            i += 2 + n
         }
+        if i != buffer.startIndex { buffer = Data(buffer[i...]) }
         return out
     }
+    /// Bytes received that do not yet form a complete message.
+    public var buffered: Int { buffer.count }
 
     /// The message with its 2-byte length (RFC 1035 §4.2.2, RFC 7766 §8), or nil when it is longer than the field can say: the
     /// length is never wrapped, so a stream can never be desynchronised by one oversized message (P1-A01).

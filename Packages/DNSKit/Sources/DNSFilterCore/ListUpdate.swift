@@ -1,4 +1,5 @@
 import CryptoKit
+import DNSCore
 import Foundation
 
 // MARK: Validators (Phase 2, batch A)
@@ -202,7 +203,7 @@ public enum ListStateFile {
     }
     public static func save(_ records: [String: ListRecord], to dir: URL) throws {
         let e = JSONEncoder(); e.outputFormatting = .sortedKeys
-        try e.encode(records).write(to: dir.appendingPathComponent(fileName), options: .atomic)
+        try PrivateFiles.write(e.encode(records), to: dir.appendingPathComponent(fileName))
     }
 }
 
@@ -346,8 +347,8 @@ public enum ListRefresher {
                 // for the copy that was held back.
                 let file = heldFile(source.id, in: dir)
                 do {
-                    try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try stored.write(to: file, options: .atomic)
+                    try PrivateFiles.prepareUserDirectory(file.deletingLastPathComponent())
+                    try PrivateFiles.write(stored, to: file)
                 } catch { return (failed(r, error, hasCopy: true, env: env), false) }
                 r.held = HeldListUpdate(rules: effective, previousRules: previous, fileDigest: hex(PolicyFingerprint.digest(stored)),
                                         contentDigest: content.digest, validators: v, at: env.now(), lines: content.rules)
@@ -372,7 +373,7 @@ public enum ListRefresher {
     public static func storeInitial(_ id: String, url: String, text: String, content: ListContent, validators: ListValidators, in dir: URL,
                                     now: Date = Date()) throws -> ListRecord {
         let stored = Data(text.utf8)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try PrivateFiles.prepareUserDirectory(dir)
         try SavedList.store(stored, at: savedFile(id, in: dir), limit: ListFetcher.sizeLimit)
         var r = ListRecord(url: url)
         r.validators = validators; r.fileDigest = hex(PolicyFingerprint.digest(stored)); r.contentDigest = content.digest; r.rules = content.rules

@@ -153,7 +153,7 @@ import Testing
         let c = h.config("A")
         #expect(await h.switchTo(rt, c, gen: 1).outcome == .applied)
         #expect(await rt.statusReport().applied != nil)
-        _ = rt.start(options: c.providerConfiguration)
+        _ = rt.start(options: c.legacyProviderConfiguration)
         #expect(await rt.statusReport().applied == nil, "start() resets the proof, so the channel must not accept requests before it")
         rt.stop()
     }

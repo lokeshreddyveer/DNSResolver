@@ -32,7 +32,8 @@ final class QueryCoalescer: @unchecked Sendable {
     }
 
     enum Outcome: Sendable {
-        case reply([UInt8], DNSWire.Parsed)
+        /// Phase 6: with the resolver's EDE codes (including those the transport removed with an OPT record it added).
+        case reply([UInt8], DNSWire.Parsed, ResolverSignals)
         case failure(String)
     }
 
@@ -82,7 +83,10 @@ final class QueryCoalescer: @unchecked Sendable {
     /// Waits for the exchange for `key`, starting it with `exchange` if this is the first such query. Returns nil when the query
     /// was not admitted (a bound was reached); the caller then makes its own exchange. A cancelled waiter gets
     /// `.failure("cancelled")` at once and does not cancel the exchange unless it was the last one waiting.
-    func run(_ key: Key, exchange: @escaping @Sendable () async -> Outcome) async -> Outcome? {
+    /// `joined` runs (outside the lock) when this query waits on an exchange already in flight instead of starting one.
+    /// `joinOnly` (Phase 6 Batch C, a diagnostic lookup): join an exchange already in flight, but never start one others would join;
+    /// with none in flight it returns nil and the caller makes its own exchange.
+    func run(_ key: Key, joinOnly: Bool = false, joined: () -> Void = {}, exchange: @escaping @Sendable () async -> Outcome) async -> Outcome? {
         let id: Int = lock.withLock { nextID += 1; return nextID }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (c: CheckedContinuation<Outcome?, Never>) in
@@ -92,9 +96,10 @@ final class QueryCoalescer: @unchecked Sendable {
                     guard f.waiters.count < maxWaitersPerFlight else { lock.unlock(); c.resume(returning: nil); return }
                     f.waiters[id] = c; f.shared += 1; joinedTotal += 1
                     lock.unlock()
+                    joined()
                     return
                 }
-                guard flights.count < maxFlights else { lock.unlock(); c.resume(returning: nil); return }
+                guard !joinOnly, flights.count < maxFlights else { lock.unlock(); c.resume(returning: nil); return }
                 let f = Flight()
                 f.waiters[id] = c
                 flights[key] = f

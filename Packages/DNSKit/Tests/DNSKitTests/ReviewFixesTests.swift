@@ -48,8 +48,8 @@ import Testing
 
     @Test func aPersistedOrXPCConfigurationWithANameIsRejected() throws {
         let bad = cfg(["dns.example"])
-        #expect(DNSProxyConfiguration(providerConfiguration: bad.providerConfiguration) == nil)
-        if case .rejected = DNSProxyConfiguration.inspect(providerConfiguration: bad.providerConfiguration) {} else { Issue.record("not rejected") }
+        #expect(DNSProxyConfiguration(providerConfiguration: bad.legacyProviderConfiguration) == nil)
+        if case .rejected = DNSProxyConfiguration.inspect(providerConfiguration: bad.legacyProviderConfiguration) {} else { Issue.record("not rejected") }
         let rt = ProxyRuntime(store: ProxyStore(directory: FileManager.default.temporaryDirectory.appendingPathComponent("ipl-\(UUID().uuidString)")),
                               makeUpstream: { _ in AtomicSwitchTests.Tagged(1) }, extensionBuild: "t")
         let ack = rt.switchResolverSync(try JSONEncoder().encode(bad), 5)

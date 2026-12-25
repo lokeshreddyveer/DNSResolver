@@ -1,6 +1,6 @@
 # ADR 0001 — Native configuration manager on NEDNSSettingsManager
 
-Status: superseded in part (2026-12-12). This records the Phase 1 decision to use `NEDNSSettingsManager`. The shipped architecture adds a DNS proxy
+Status: superseded in part (2026-12-12). This records the original decision to use `NEDNSSettingsManager`. The shipped architecture adds a DNS proxy
 system extension for DoQ, DoH3, ODoH and local filtering, and is encrypted-only (no cleartext, no `allowFailover`): see `README.md`,
 `Documentation/Protocols.md` and `Documentation/Security/strict-encrypted-dns.md`.
 
@@ -11,8 +11,8 @@ system extension for DoQ, DoH3, ODoH and local filtering, and is encrypted-only 
 - `NEDNSSettings.allowFailover` is new in macOS 26: the plaintext-fallback switch. Default must stay false (no silent downgrade).
 - `matchDomains`, `searchDomains`, `onDemandRules` exist: split-horizon/local domains can be excluded; per-network activation is possible.
 - `NEDNSSettingsConfigurationDidChangeNotification` lets the app observe external changes.
-- Entitlement: `com.apple.developer.networking.networkextension` containing `dns-settings`, in the app's own signature, backed by a provisioning profile. Developer ID builds need a Developer ID profile with the Network Extensions capability (forum reports of profile mismatch, esp. the `-systemextension` suffix on other values; `dns-settings` is not suffixed). To be confirmed against Apple's "Developer ID Network Extension" article during Phase 4.
-- VPN adapters (utun interfaces of third-party VPNs) commonly supply supplemental resolvers. Real-system tests must treat VPN coexistence as normal.
+- Entitlement: `com.apple.developer.networking.networkextension` containing `dns-settings`, in the app's own signature, backed by a provisioning profile. Developer ID builds need a Developer ID profile with the Network Extensions capability (forum reports of profile mismatch, esp. the `-systemextension` suffix on other values; `dns-settings` is not suffixed). To be confirmed against Apple's "Developer ID Network Extension" article.
+- VPN adapters (utun interfaces of third-party VPNs) commonly supply supplemental resolvers. The app must treat VPN coexistence as normal.
 
 ## Decision
 One mechanism for all modes: `NEDNSSettingsManager`.
@@ -35,10 +35,10 @@ The app never reads or writes SystemConfiguration network services, so DHCP/manu
 1. Cleartext via NEDNSSettingsManager is verified in headers but its real-system behaviour (esp. alongside VPN supplemental resolvers, scoped queries) must be measured on hardware — fallback is a read-only-SC + SCPreferences adapter behind the same protocol.
 2. Only one NEDNSSettingsManager config per app and OS enables it via System Settings > VPN & Network > DNS: lifecycle state "awaiting approval" is real; the app cannot self-enable.
 3. Provisioning: needs App ID with Network Extensions capability created in the developer portal (a developer-account action).
-4. Fallback behaviour when DoH/DoT is unreachable must be tested and disclosed, not assumed.
+4. Fallback behaviour when DoH/DoT is unreachable must be disclosed, not assumed.
 
 ## State machine
-systemDefault → applying → awaitingApproval → configuredUnverified → activeVerified; plus degraded, conflicting, restoring, failed. Transaction: read → validate → snapshot → apply → reload → verify → commit/rollback. Coordinator is a Swift actor over a `DNSPlatform` protocol (mock in tests).
+systemDefault → applying → awaitingApproval → configuredUnverified → activeVerified; plus degraded, conflicting, restoring, failed. Transaction: read → validate → snapshot → apply → reload → verify → commit/rollback. Coordinator is a Swift actor over a `DNSPlatform` protocol.
 
 ## Modules (only those with real responsibility)
 DNSCore (models, validation, state machine, coordinator) · DNSProviders (catalog data) · DNSDiagnostics (on-demand latency/benchmark, effective-config read) · Persistence (Codable/UserDefaults, import/export) · DesignSystem · App target with NetworkExtension adapter in `Platform/macOS`. NetworkMonitoring folds into the platform adapter (NWPathMonitor) until it grows.

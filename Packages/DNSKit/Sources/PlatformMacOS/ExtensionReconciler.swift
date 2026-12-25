@@ -33,6 +33,7 @@ public enum ExtensionPlan: Equatable, Sendable {
     /// A replacement for this exact pair was submitted a moment ago; wait for it.
     case inProgress(from: String, to: String)
     /// The same replacement was already tried the allowed number of times without the installed build changing: stop (no loop).
+    /// Attempts made before the installed build last changed do not count (see `ExtensionReconcile.sinceInstalled`).
     case stuck(from: String, to: String, attempts: Int)
 }
 
@@ -45,17 +46,17 @@ public struct ActivationAttempt: Codable, Equatable, Sendable {
 public enum ExtensionReconcile {
     /// A second request for the same pair inside this window is treated as "still in progress".
     public static let inProgressWindow: TimeInterval = 90
-    /// Attempts for one (installed, embedded) pair before giving up until the pair changes.
+    /// Attempts for one (installed, embedded) pair, made while that build stayed installed, before giving up until the pair changes.
     public static let maxAttempts = 2
 
     public static func plan(embedded: String, installed: [InstalledExtension], proxyInUse: Bool,
                             history: [ActivationAttempt], now: Date = Date()) -> ExtensionPlan {
         let live = installed.filter { !$0.isUninstalling }
         if live.contains(where: \.isAwaitingUserApproval) { return .needsApproval }
-        guard let current = live.first(where: \.isEnabled) ?? live.first else { return .notInstalled }
+        guard let current = installedBuild(installed) else { return .notInstalled }
         if current.version == embedded && current.isEnabled { return .compatible(build: embedded) }
         guard proxyInUse else { return .updateDeferred(installed: current.version, embedded: embedded) }
-        let same = history.filter { $0.installed == current.version && $0.embedded == embedded }
+        let same = sinceInstalled(history, current.version).filter { $0.embedded == embedded }
         if same.contains(where: { $0.outcome == "reboot" }) { return .rebootRequired(embedded: embedded) }
         if let last = same.max(by: { $0.at < $1.at }), last.outcome == "submitted", now.timeIntervalSince(last.at) < inProgressWindow {
             return .inProgress(from: current.version, to: embedded)
@@ -64,6 +65,23 @@ public enum ExtensionReconcile {
         let tried = same.filter { $0.outcome == "submitted" }.count
         if tried >= maxAttempts { return .stuck(from: current.version, to: embedded, attempts: tried) }
         return .replace(from: current.version, to: embedded)
+    }
+
+    /// The copy macOS counts as installed: the enabled one, else any that is not waiting to be removed.
+    public static func installedBuild(_ installed: [InstalledExtension]) -> InstalledExtension? {
+        let live = installed.filter { !$0.isUninstalling }
+        return live.first(where: \.isEnabled) ?? live.first
+    }
+
+    /// The records that still describe the build installed now: those made after the last record taken while a different
+    /// build was installed. An attempt counts against `maxAttempts` only while the installed build has not changed since it
+    /// was made, which is what the guard is for (macOS accepted the request, or failed it, and the same build is still
+    /// installed). Once another build was seen installed, the earlier attempts did take effect at some point, so a later
+    /// rollback or re-upgrade between the same two builds starts with nothing counted, and an old "reboot" record no longer
+    /// applies. Records are kept in the order they were made, so a clock change cannot reorder them.
+    public static func sinceInstalled(_ history: [ActivationAttempt], _ installed: String) -> [ActivationAttempt] {
+        guard let last = history.lastIndex(where: { $0.installed != installed }) else { return history }
+        return Array(history[(last + 1)...])
     }
 }
 
@@ -101,7 +119,8 @@ final class ExtensionPropertiesFetcher: NSObject, OSSystemExtensionRequestDelega
     private var continuation: CheckedContinuation<[InstalledExtension]?, Never>?
 
     func fetch(identifier: String, timeout: TimeInterval = 10) async -> [InstalledExtension]? {
-        await withCheckedContinuation { (c: CheckedContinuation<[InstalledExtension]?, Never>) in
+        guard AppIdentity.isProductionBuild else { return nil }       // a test build does not ask (nil: macOS could not be asked)
+        return await withCheckedContinuation { (c: CheckedContinuation<[InstalledExtension]?, Never>) in
             lock.lock(); continuation = c; lock.unlock()
             let req = OSSystemExtensionRequest.propertiesRequest(forExtensionWithIdentifier: identifier, queue: .main)
             req.delegate = self
@@ -141,11 +160,14 @@ public actor ExtensionReconciler {
     private let history: ActivationHistoryStore
     private var running = false
     private let fetch: @Sendable () async -> [InstalledExtension]?
+    private let activate: @Sendable () async throws -> Void
 
+    /// `fetch` and `activate` default to the SystemExtensions requests; tests pass their own so no request reaches macOS.
     public init(controller: DNSProxyController, control: ProxyControlClient, history: ActivationHistoryStore = UserDefaultsActivationHistory(),
-                fetch: (@Sendable () async -> [InstalledExtension]?)? = nil) {
+                fetch: (@Sendable () async -> [InstalledExtension]?)? = nil, activate: (@Sendable () async throws -> Void)? = nil) {
         self.controller = controller; self.control = control; self.history = history
         self.fetch = fetch ?? { await ExtensionPropertiesFetcher().fetch(identifier: DNSProxyController.extensionBundleID) }
+        self.activate = activate ?? { [controller] in try await controller.activateExtension() }
     }
 
     /// The build number inside this app's bundle (the one macOS would install).
@@ -159,6 +181,13 @@ public actor ExtensionReconciler {
         running = true; defer { running = false }
         let installed = await fetch() ?? []
         var attempts = history.load()
+        // What is installed now is itself evidence: records made while another build was installed no longer count, so they
+        // are dropped here (once, when the installed build changed) and an older app build that reads this list afterwards
+        // is not stopped by them either. Nothing is dropped when macOS could not be asked.
+        if let current = ExtensionReconcile.installedBuild(installed) {
+            let kept = ExtensionReconcile.sinceInstalled(attempts, current.version)
+            if kept != attempts { attempts = kept; history.save(attempts) }
+        }
         let plan = ExtensionReconcile.plan(embedded: embedded, installed: installed, proxyInUse: proxyInUse, history: attempts, now: now())
         let pending = installed.filter(\.isUninstalling).count
         var report = Report(status: .unknown, embeddedBuild: embedded, installedBuilds: installed.filter { !$0.isUninstalling }.map(\.version),
@@ -191,7 +220,7 @@ public actor ExtensionReconciler {
             report.status = .updating(from: f, to: t)
             attempts.append(ActivationAttempt(installed: f, embedded: t, at: now(), outcome: "submitted")); history.save(attempts)
             do {
-                try await controller.activateExtension()
+                try await activate()
                 attempts.append(ActivationAttempt(installed: f, embedded: t, at: now(), outcome: "completed")); history.save(attempts)
             } catch DNSPlatformError.approvalRequired {
                 report.status = .needsApproval; mark(&attempts, f, t, "approval", now()); return report

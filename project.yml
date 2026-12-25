@@ -23,7 +23,14 @@ targets:
   DNSResolver:
     type: application
     platform: macOS
-    sources: [Apps/macOS/Sources, Apps/macOS/Resources]
+    sources:
+      - Apps/macOS/Sources
+      - Apps/macOS/Resources
+      # Shipped inside the app so the licence and the notices reach everyone who gets a copy (one copy each, at the root).
+      - path: LICENSE
+        buildPhase: resources
+      - path: THIRD_PARTY_NOTICES.md
+        buildPhase: resources
     dependencies:
       - package: DNSKit
         product: DNSCore
@@ -46,10 +53,10 @@ targets:
         CFBundleDisplayName: DNS Resolver
         CFBundleIconFile: AppIcon
         CFBundleShortVersionString: "0.1.0"
-        CFBundleVersion: "66"
+        CFBundleVersion: "85"
         LSApplicationCategoryType: public.app-category.utilities
         LSMinimumSystemVersion: "15.0"
-        NSHumanReadableCopyright: ""
+        NSHumanReadableCopyright: "Copyright © 2026 Reddy Apps. All rights reserved."
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.dnsresolver.app
@@ -59,9 +66,13 @@ targets:
         CODE_SIGN_IDENTITY: "-"
         CODE_SIGNING_ALLOWED: NO
       configs:
+        # Debug and Release are test builds (simulation, UI tests, measurements) with their own identity, so they never share the
+        # installed app's preferences, saved state or Launch Services entry. Only Production ships as com.dnsresolver.app. See AppIdentity.
         Debug:
+          PRODUCT_BUNDLE_IDENTIFIER: com.dnsresolver.test
           CODE_SIGN_ENTITLEMENTS: Configuration/Entitlements/Development.entitlements
         Release:
+          PRODUCT_BUNDLE_IDENTIFIER: com.dnsresolver.test
           CODE_SIGN_ENTITLEMENTS: Configuration/Entitlements/Development.entitlements
         # Production needs the DNS Settings capability + Developer ID profile (final integration phase).
         Production:

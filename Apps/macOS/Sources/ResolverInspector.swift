@@ -333,6 +333,10 @@ struct ResolverInspector: View {
                     Text("Enter your configuration ID to continue.").font(.system(size: 12)).foregroundStyle(Tone.warn.color)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                // Static facts recorded from the operator's pages (Batch E providers); never fetched at run time.
+                if let p = model.selectedProvider, let v = model.selectedVariant, let f = p.facts {
+                    ForEach(f.detailRows(for: v), id: \.self) { r in row(r.key, r.value, tint: r.key == "Status" ? Tone.warn.color : nil) }
+                }
             }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: model.detailsText)
         }
@@ -383,6 +387,7 @@ struct ResolverInspector: View {
 
     private func row(_ k: String, _ v: String, mono: Bool = false, tint: Color? = nil) -> some View {
         InspectorRow(key: k, value: v, mono: mono, tint: tint, highContrast: highContrast)
+            .accessibilityIdentifier("detail.\(k)")     // for UI tests; VoiceOver reads the combined key and value
             // Selectable text makes the macOS accessibility audit report a parent/child mismatch, so copying is a context-menu action.
             .contextMenu { Button("Copy \(k)") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(v, forType: .string) } }
     }
@@ -405,8 +410,9 @@ private struct InspectorSurface: View {
             if highContrast {
                 shape.strokeBorder(.white.opacity(0.3), lineWidth: 1)
             } else {
-                shape.strokeBorder(LinearGradient(stops: [.init(color: .white.opacity(0.10), location: 0), .init(color: .white.opacity(0), location: 0.28)],
-                                                  startPoint: .top, endPoint: .bottom), lineWidth: 1)
+                // Phase 7 Batch 7E: masked rather than stroked with the gradient, so the panel is not painted into a bitmap of its own.
+                GradientEdge(shape, gradient: Gradient(stops: [.init(color: .white.opacity(0.10), location: 0), .init(color: .white.opacity(0), location: 0.28)]),
+                             startPoint: .top, endPoint: .bottom, lineWidth: 1)
             }
         }
     }

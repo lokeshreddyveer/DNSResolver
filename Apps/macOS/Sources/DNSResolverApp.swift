@@ -11,7 +11,8 @@ struct DNSResolverApp: App {
         Window("DNS Resolver", id: "main") {
             RootView()
                 .environment(model)
-                .frame(minWidth: RootView.windowSize.width, idealWidth: RootView.windowSize.width, minHeight: RootView.windowSize.height, idealHeight: RootView.windowSize.height)
+                .frame(minWidth: RootView.minimumWindowSize.width, idealWidth: RootView.openingWindowSize.width,
+                       minHeight: RootView.minimumWindowSize.height, idealHeight: RootView.openingWindowSize.height)
                 .background(WindowConfigurator())
                 .preferredColorScheme(.dark)
         }
@@ -24,10 +25,19 @@ struct DNSResolverApp: App {
         MenuBarExtra {
             MenuBarView().environment(model).preferredColorScheme(.dark)
         } label: {
-            Image(systemName: model.presentation.symbol)
-                .accessibilityLabel("DNS Resolver: \(model.presentation.title)")
+            MenuBarLabel(model: model)
         }
         .menuBarExtraStyle(.window)
+    }
+}
+
+/// Phase 7 Batch 7B: the menu-bar icon reads only the icon and title it shows (`AppModel.menuBarStatus`), never the status report
+/// itself, so it is drawn again only when what it shows changes, and the app's scenes are not rebuilt for a report.
+private struct MenuBarLabel: View {
+    let model: AppModel
+    var body: some View {
+        let s = model.menuBarStatus
+        Image(systemName: s.symbol).accessibilityLabel("DNS Resolver: \(s.title)")
     }
 }
 

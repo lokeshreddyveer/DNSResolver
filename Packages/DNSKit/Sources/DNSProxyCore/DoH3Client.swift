@@ -21,6 +21,12 @@ public actor DoH3Client: DNSUpstream {
 
     public func query(_ message: Data) async throws -> Data {
         guard message.count >= 12, message.count <= 65_535 else { throw DNSProxyError.badResponse }
+        // Phase 5 Batch D: every ordinary query is padded (RFC 7830, RFC 8467 §4.1) before it is handed to the session.
+        let (padded, plan) = QueryPadding.pad(message)
+        return try QueryPadding.restore(try await exchangeQuery(padded), plan)
+    }
+
+    private func exchangeQuery(_ message: Data) async throws -> Data {
         let (authority, path) = (self.authority, config.path)
         return try await session.perform(attempts: 3, query: message) { g in
             let body: Data

@@ -177,6 +177,7 @@ final class DoHConnection: @unchecked Sendable, PooledConnection {
         let tls = NWProtocolTLS.Options()
         sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, serverName)
         sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "http/1.1")
+        TLSPolicy.applyTCP(tls.securityProtocolOptions)
         let tcp = NWProtocolTCP.Options(); tcp.noDelay = true; tcp.connectionTimeout = ConnectLimit.seconds(connectTimeout)
         conn = NWConnection(host: NWEndpoint.Host(address), port: NWEndpoint.Port(rawValue: port) ?? 443, using: NWParameters(tls: tls, tcp: tcp))
         host = serverName; self.path = path
@@ -197,9 +198,12 @@ final class DoHConnection: @unchecked Sendable, PooledConnection {
         }
     }
 
-    private(set) var wasCancelled = false
+    /// Under a lock: an idle connection may be cancelled from another pool's thread (`IdleConnections`, Phase 7 Batch 7H).
+    private let cancelLock = NSLock()
+    private var cancelledFlag = false
+    var wasCancelled: Bool { cancelLock.withLock { cancelledFlag } }
     var isCancelled: Bool { wasCancelled }
-    func cancel() { wasCancelled = true; conn.cancel() }
+    func cancel() { cancelLock.withLock { cancelledFlag = true }; conn.cancel() }
 
     func exchange(_ query: Data) async throws -> Data {
         let body = try await request(method: "POST", path: path, contentType: "application/dns-message", body: query)
@@ -415,7 +419,13 @@ public actor DoHClient: DNSUpstream {
 
     private enum Route { case h1(DoHConnection, gated: Bool), h2(DoH2Session) }
 
+    /// Phase 5 Batch D: every ordinary query is padded (RFC 7830, RFC 8467 §4.1) at the moment it is handed to the transport.
     public func query(_ message: Data) async throws -> Data {
+        let (padded, plan) = QueryPadding.pad(message)
+        return try QueryPadding.restore(try await exchangeQuery(padded), plan)
+    }
+
+    private func exchangeQuery(_ message: Data) async throws -> Data {
         var last: Error = DNSProxyError.noAddresses
         if closed { throw CancellationError() }
         var failures = 0

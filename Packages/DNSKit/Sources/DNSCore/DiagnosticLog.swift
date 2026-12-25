@@ -196,6 +196,63 @@ public final class DiagnosticLog: @unchecked Sendable {
         t = t.replacingOccurrences(of: #"\b[A-Za-z0-9_-]{24,}\b"#, with: "‹token›", options: .regularExpression)
         // "<id>.dns.example" where the first label is 6-16 hex or mixed digits+letters of an identifier shape, and more labels follow.
         t = t.replacingOccurrences(of: #"\b(?=[a-z0-9]*[0-9])(?=[a-z0-9]*[a-z])[a-z0-9]{6,16}\.(?=[a-z0-9-]+\.[a-z]{2,})"#, with: "‹id›.", options: .regularExpression)
+        // What is left of a name around a replaced part goes with it: "‹id›.corp.example", "x.‹private›" or "ab‹token›.example" still
+        // name an organisation or a person, so the whole name becomes one marker (an address with one becomes ‹email›).
+        // Literal searches compare UTF-16 units, so "@" followed by a combining mark still counts.
+        if t.range(of: "‹", options: .literal) != nil {
+            if t.range(of: "@", options: .literal) != nil {
+                t = markedAddress.stringByReplacingMatches(in: t, range: NSRange(location: 0, length: t.utf16.count), withTemplate: "‹email›")
+            }
+            t = collapseNames(t)
+        }
         return t
     }
+
+    // Every name markedName takes is an unbroken run of label characters, markers and dots holding a marker and a dot, so only
+    // those runs are searched: a marker standing alone ("id ‹token›;") costs no regex pass, and a long line costs one per name.
+    // Transparent bounds let the lookarounds see the text beside a run, so the result is the same as searching the whole line.
+    private static func collapseNames(_ s: String) -> String {
+        var t = s; t.makeContiguousUTF8()                                // the regex passes hand back a bridged string, slow to walk
+        var runs: [NSRange] = [], start = 0, at = 0, open = false, marker = false, dot = false
+        for u in t.unicodeScalars {
+            let isDot = u == "." || u == "\u{3002}" || u == "\u{FF0E}" || u == "\u{FF61}"
+            if u == "‹" || u == "›" || joinsName(u) {
+                if !open { open = true; start = at; marker = false; dot = false }
+                marker = marker || u == "‹"; dot = dot || isDot
+            } else if open {
+                open = false
+                if marker && dot { runs.append(NSRange(location: start, length: at - start)) }
+            }
+            at += UTF16.width(u)
+        }
+        if open && marker && dot { runs.append(NSRange(location: start, length: at - start)) }
+        guard !runs.isEmpty else { return t }
+        let m = NSMutableString(string: t)
+        for r in runs.reversed() {                                       // from the end, so the earlier ranges stay where they were
+            markedName.replaceMatches(in: m, options: [.withTransparentBounds, .withoutAnchoringBounds], range: r, withTemplate: "‹name›")
+        }
+        return m as String
+    }
+
+    private static func joinsName(_ u: Unicode.Scalar) -> Bool {
+        switch u {
+        case "_", "-", ".", "\u{3002}", "\u{FF0E}", "\u{FF61}": return true
+        case _ where u.isASCII: return u.properties.isAlphabetic || ("0"..."9").contains(u)
+        default: break
+        }
+        switch u.properties.generalCategory {
+        case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter,
+             .decimalNumber, .letterNumber, .otherNumber, .nonspacingMark, .spacingMark, .enclosingMark,
+             .unassigned: return true                                    // in case ICU knows a newer character than these tables
+        default: return false
+        }
+    }
+
+    // A label character, a marker this sanitizer writes, any label, a label holding a marker, and the dots IDNA reads as label separators.
+    private static let c = #"[\p{L}\p{N}\p{M}_-]"#, k = #"‹(?:private|token|id)›"#, d = #"[.\x{3002}\x{FF0E}\x{FF61}]"#
+    private static let label = "(?:\(c)|\(k))+", marked = "\(c)*\(k)(?:\(c)|\(k))*"
+    // Not inside a path, an IPv6 zone or a URL scheme ("x.‹token›.https://…"): the report's own passes take those whole.
+    private static let markedName = try! NSRegularExpression(pattern: #"(?<![\p{L}\p{N}\p{M}_%/-])(?:"#
+        + "(?:\(label)\(d))+\(marked)(?:\(d)\(label))*|\(marked)(?:\(d)\(label))+" + #")(?![\p{L}\p{N}\p{M}_-]|:/)"#)
+    private static let markedAddress = try! NSRegularExpression(pattern: #"[\p{L}\p{N}\p{M}._%+-]+@(?:"# + "\(c)|\(k)|\(d))*\(k)(?:\(c)|\(k)|\(d))*")
 }

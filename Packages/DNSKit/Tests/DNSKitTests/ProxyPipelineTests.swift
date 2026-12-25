@@ -19,6 +19,7 @@ func makeResponse(for q: Data, cnames: [String] = [], a: [UInt8]? = [1, 2, 3, 4]
     let p = DNSWire.parse(qb)!
     var r = Array(qb[0..<p.questionEnd])
     r[2] = 0x81; r[3] = 0x80 | rcode
+    r[10] = 0; r[11] = 0                      // no additional records are written (an EDNS query's ARCOUNT is not copied)
     var answers: [[UInt8]] = []
     func rec(_ type: UInt16, _ rdata: [UInt8], _ ttl: UInt32) -> [UInt8] {
         [0xC0, 0x0C, UInt8(type >> 8), UInt8(type & 0xFF), 0, 1, UInt8(ttl >> 24), UInt8((ttl >> 16) & 0xFF), UInt8((ttl >> 8) & 0xFF), UInt8(ttl & 0xFF),

@@ -314,6 +314,7 @@ actor QUICSession {
         quic.initialMaxStreamsBidirectional = 100
         quic.initialMaxStreamsUnidirectional = 8
         sec_protocol_options_set_tls_server_name(quic.securityProtocolOptions, serverName)
+        TLSPolicy.applyQUIC(quic.securityProtocolOptions)
         #if DEBUG
         // Test builds only: validate against the given anchors instead of the system's, still as a full TLS server check for
         // `serverName` (chain, validity, name). Not compiled into a release build; production callers never pass anchors.
@@ -403,6 +404,12 @@ public actor DoQClient: DNSUpstream {
 
     public func query(_ message: Data) async throws -> Data {
         guard message.count >= 12, message.count <= 65_535 else { throw DNSProxyError.badResponse }
+        // Phase 5 Batch D: RFC 9250 §5.4 requires padding on DoQ; every ordinary query is padded (RFC 8467 §4.1) before it is sent.
+        let (padded, plan) = QueryPadding.pad(message)
+        return try QueryPadding.restore(try await exchangeQuery(padded), plan)
+    }
+
+    private func exchangeQuery(_ message: Data) async throws -> Data {
         // Up to three tries: the first on the shared connection, then reconnects with a short, growing pause so a server that just
         // dropped the connection is not hit by every in-flight query reconnecting at the same instant (RFC 9520 §3.2 backoff).
         let session = self.session, recovery = self.recovery, budget = RecoveryBudget()

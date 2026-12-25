@@ -5,7 +5,7 @@ import Foundation
 /// Wire types for the app ⇄ extension control channel. Version 2 adds the handshake, generation-checked resolver
 /// replacement and the status report; a peer that speaks another version is refused with an explicit error.
 public enum ProxyControl {
-    public static let protocolVersion = 5          // 5: the rule tester (`inspect`), Phase 1
+    public static let protocolVersion = 7          // 5: the rule tester (`inspect`), Phase 1; 6: domain routes in the policy, `verifyRoute` (Phase 4); 7: the lookup tool (`lookup`, `cancelLookup`) and query inspection (`inspection`), Phase 6
     /// The reply to an `applyPolicy` older than the policy in force. The app recognises it by this text, then raises its version and tries again.
     public static let stalePolicyReply = PolicyPublisher.staleReply
     /// The reply to a settings-only or filter-only change when the saved copy of the policy in force is damaged (A45-03): nothing
@@ -91,21 +91,29 @@ public struct QueryOutcomes: Codable, Equatable, Sendable {
     /// attributed to the one now serving. The previous sets stay available in `ProxyStatusReport.history`.
     public var resolver: String? = nil
     public var generation: Int? = nil
+    /// Phase 6 Batch B: when these counts started: the activation's start, the session's (the extension's start, or filtering being
+    /// switched on), or the last Reset. Nil from an older extension.
     public var since: Date? = nil
     /// Answered by a local filter rule (not a resolver failure and not sent anywhere) and answered from the cache.
     public var blocked: UInt64? = nil, cached: UInt64? = nil
+    /// Phase 6 Batch B: answered with a resolver's data (fresh or cached), and answered here (rewrites, local answers, FORMERR).
+    public var allowed: UInt64? = nil, rewritten: UInt64? = nil
     /// REFUSED answers the resolver returned (nil from an older extension, which counted them as allowed).
     public var upstreamRefused: UInt64? = nil
     /// Transport attempts that failed but were recovered, connections opened, and any pacing; separate from final failures.
     public var transport: TransportTelemetry.Snapshot? = nil
+    /// Phase 6 Batch A: latency estimates, answer classes, RCODEs, EDE codes and cache misses for the same scope (nil from an older
+    /// extension).
+    public var traffic: TrafficSummary? = nil
     public init(_ s: DNSProxyStats, transport: TransportTelemetry.Snapshot? = nil) {
         total = s.total; failed = s.failed; failedInWarmup = s.failedInWarmup; upstreamServfail = s.upstreamServfail; failedBy = s.failedBy
         recentTotal = s.recentTotal; recentFailed = s.recentFailed; recentResolverErrors = s.recentResolverErrors; self.transport = transport
         blocked = s.blocked; cached = s.cached; upstreamRefused = s.upstreamRefused
+        allowed = s.allowed; rewritten = s.rewritten; since = s.since
     }
     public init(era e: ResolverEra, transport: TransportTelemetry.Snapshot? = nil) {
         self.init(e.stats, transport: transport)
-        resolver = e.name; generation = e.generation; since = e.started
+        resolver = e.name; generation = e.generation; traffic = e.traffic    // `since`: the counts' own start (a Reset moves it)
     }
     /// Transport health: share of the last minute's resolver lookups that the transport could not complete (timeout, connection,
     /// invalid reply), 0 when there were too few to say. The resolver's own SERVFAIL/REFUSED answers are resolution health, below.
@@ -157,6 +165,14 @@ public struct QueryOutcomes: Codable, Equatable, Sendable {
         }
         return parts.isEmpty ? nil : parts.joined(separator: "; ")
     }
+    /// Phase 6: local failures that were the transport's or the connection's (timeouts included), apart from decisions made here.
+    public var transportFailures: UInt64 { failedBy.reduce(0) { $0 + (FailureCause.isTransport($1.key) ? $1.value : 0) } }
+    public var timeouts: UInt64 { failedBy[FailureCause.timeout] ?? 0 }
+    /// Phase 6: the share of cacheable lookups answered from the cache (nil before any, or from an older extension).
+    public var cacheHitRatio: Double? {
+        guard let hits = cached, let misses = traffic?.cacheMisses, hits + misses > 0 else { return nil }
+        return Double(hits) / Double(hits + misses)
+    }
     /// "11 failed · 9 resolver timeout, 2 connection closed" (nil when nothing failed).
     public var summary: String? {
         let refused = upstreamRefused ?? 0
@@ -203,6 +219,39 @@ public struct RouteCheck: Codable, Equatable, Sendable {
     public init(changedAt: Date, verifiedAt: Date? = nil, failure: String? = nil) { self.changedAt = changedAt; self.verifiedAt = verifiedAt; self.failure = failure }
 }
 
+/// P4-R09, P4-R11: what the queries sent through one route resolver showed since it was put in use (the extension started, or its
+/// settings changed). Counts and clock readings only, never a name. A reply the resolver sent (even SERVFAIL or REFUSED) is an
+/// answered exchange; a connection or transport failure, a timeout or an invalid reply is a failure. A query that never left
+/// (withdrawn after a route change, cancelled, or refused for lack of capacity) is neither.
+///
+/// As for the main resolver (Phase 3, P3-A02 and P3-A08), an exchange counts for the network it was sent on: `current` and
+/// `consecutiveFailures` hold only exchanges sent on the network in use now, and a late reply from an earlier network never replaces
+/// what a later network showed. Order is the order the extension observed them in, never a time comparison; times are continuous-clock
+/// readings of `bootSession` (they count sleep and do not move when the wall clock is changed).
+public struct RouteResolverHealth: Codable, Equatable, Sendable {
+    public struct Observation: Codable, Equatable, Sendable {
+        public var answered: Bool
+        /// The continuous clock, in nanoseconds, when the reply or the failure was observed.
+        public var continuous: UInt64
+        public init(answered: Bool, continuous: UInt64) { self.answered = answered; self.continuous = continuous }
+    }
+    /// The latest exchange sent on the current network; nil when none has been since the network changed (or ever).
+    public var current: Observation?
+    /// Exchanges sent on the current network that failed in a row, up to the latest.
+    public var consecutiveFailures: Int
+    /// The latest exchange observed from the most recent network that had one: the same as `current` when that is the current network,
+    /// otherwise what was last seen on an earlier network (never confirmation for this one).
+    public var lastObserved: Observation?
+    public var answered: UInt64
+    public var failed: UInt64
+    public var bootSession: String?
+    public init(current: Observation? = nil, consecutiveFailures: Int = 0, lastObserved: Observation? = nil, answered: UInt64 = 0,
+                failed: UInt64 = 0, bootSession: String? = nil) {
+        self.current = current; self.consecutiveFailures = consecutiveFailures; self.lastObserved = lastObserved
+        self.answered = answered; self.failed = failed; self.bootSession = bootSession
+    }
+}
+
 public struct ProxyStatusReport: Codable, Equatable, Sendable {
     public var hello: ProxyHello
     public var applied: AppliedUpstream?
@@ -219,6 +268,9 @@ public struct ProxyStatusReport: Codable, Equatable, Sendable {
     public var servingFromFallback: Bool
     /// Set while the proxy runs without a supported resolver (every query is refused with SERVFAIL); says why.
     public var failClosedReason: String? = nil
+    /// P5-15: true when the refusal is only because no resolver is saved yet (a first start, or a lost store): the app applies the
+    /// resolver the user chose over this channel. nil from an older extension, and whenever a resolver is serving or was refused.
+    public var awaitingConfiguration: Bool? = nil
     /// Sound replies in a row that were SERVFAIL/REFUSED/etc. (nil from an older extension). Not resolving is not the same as healthy.
     public var consecutiveResolverErrors: Int? = nil
     /// P3-02: upstream lookups answered in a row since the last transport failure (nil from an older extension).
@@ -237,6 +289,21 @@ public struct ProxyStatusReport: Codable, Equatable, Sendable {
     public var routeCheck: RouteCheck? = nil
     /// Private domains the system declared and the encrypted forwarders in use (nil from an older extension).
     public var privateDomains: PrivateDomainsReport? = nil
+    /// Phase 4: SHA-256 (hex) of the settings in force, domain routes included, as committed with `policyVersion`. With
+    /// `policyDigest` (the filter) it names the whole effective policy. nil from an older extension.
+    public var settingsDigest: String? = nil
+    /// Phase 4: set when the routes could not be restored or migrated at start (why, without names); the routes in force are then
+    /// the ones listed in `privateDomains`. nil when there is nothing to report.
+    public var routingNote: String? = nil
+    /// P4-R05: the exception ends in force, as the extension enforces them (nil from an older extension, or with no exceptions).
+    public var exceptionTerms: ExceptionTermsReport? = nil
+    /// P4-R09: what queries showed of each resolver that routes and exceptions use, by its key in the routing policy's targets (nil
+    /// from an older extension, or with no such resolver). Evidence from queries already made, never from a probe.
+    public var routeResolvers: [String: RouteResolverHealth]? = nil
+    /// Phase 6 Batch A: the shared cache's size and turnover since the extension started (nil from an older extension).
+    public var cache: CacheSummary? = nil
+    /// Phase 6 Batch D: set while query inspection is capturing (its session, time left and entry count; never an entry).
+    public var inspection: QueryInspectionStatus? = nil
     public var events: [DiagnosticEntry]? = nil
     public init(hello: ProxyHello, applied: AppliedUpstream?, lastUpstreamSuccess: Date?, lastUpstreamFailure: Date?,
                 consecutiveFailures: Int, filteringEnabled: Bool, filterRules: Int, servingFromFallback: Bool) {
@@ -319,3 +386,19 @@ public enum ChainAdvice {
     }
 }
 
+
+
+/// Phase 4: a resolver to check before a route to it is saved. The check sends one query over the resolver's own encrypted transport
+/// and changes nothing in force: a private network's resolver must answer the SOA query for the domain itself (NOERROR or NXDOMAIN),
+/// as Build 66 required of forwarders; an internet route's resolver must pass the same probe a resolver switch uses.
+public struct RouteVerificationRequest: Codable, Sendable, Equatable {
+    public var domain: String
+    public var network: DomainRoute.Network
+    public var resolver: DNSProxyConfiguration
+    public init(domain: String, network: DomainRoute.Network, resolver: DNSProxyConfiguration) { self.domain = domain; self.network = network; self.resolver = resolver }
+}
+public struct RouteVerificationAck: Codable, Sendable, Equatable {
+    public var verified: Bool
+    public var error: String?
+    public init(verified: Bool, error: String? = nil) { self.verified = verified; self.error = error }
+}

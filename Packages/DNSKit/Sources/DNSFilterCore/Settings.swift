@@ -140,6 +140,10 @@ public struct FilterSettings: Codable, Sendable, Equatable {
         /// nil in settings from an older app. Settings sent without a filter keep, for a segment of the filter in force that they do
         /// not define, the activation it had (`bound(toHeld:previous:)`): the structural change that removed it has not been applied.
         public var definedSegments: [String]? = nil
+        /// Phase 4: the domain routes and the encrypted resolvers they name, committed with these settings as one version. nil from an
+        /// app that sends none (Build 66 and earlier): the routes in force are kept. Build 66 decodes these settings with only the keys
+        /// it knows, so this field is ignored there and a rollback keeps the filter and its settings.
+        public var routing: RoutingPolicy? = nil
         /// The largest settings message either side accepts. It carries the exception lists and, since batch E, when each rule group
         /// and scheduled list applies; every one of those is bounded, and their largest total (about 115 KB) stays well below this.
         public static let maxEncodedBytes = 256 * 1024
@@ -150,7 +154,7 @@ public struct FilterSettings: Codable, Sendable, Equatable {
             self.rebindingProtection = rebindingProtection; self.rebindingExceptions = rebindingExceptions; self.temporaryExceptions = temporaryExceptions
         }
         enum CodingKeys: String, CodingKey { case enabled, blockMode, cacheEnabled, keepEffective, privateRelayFallback, rebindingProtection, rebindingExceptions, temporaryExceptions,
-                                                  segmentActivation, definedSegments }
+                                                  segmentActivation, definedSegments, routing }
         public init(from d: Decoder) throws {
             let c = try d.container(keyedBy: CodingKeys.self)
             enabled = try c.decode(Bool.self, forKey: .enabled)
@@ -184,6 +188,7 @@ public struct FilterSettings: Codable, Sendable, Equatable {
                 }
             }
             definedSegments = ds
+            routing = try c.decodeIfPresent(RoutingPolicy.self, forKey: .routing)
         }
 
         /// P2-A01: these settings applied to the filter in force when they arrive without a new one. `held`: that filter's segment
@@ -265,22 +270,39 @@ public struct TemporaryException: Codable, Sendable, Equatable, Hashable, Identi
 
 /// The settings' name lists in the form a query checks them: canonical bytes, decided once per settings change, not per query.
 public struct RuntimeExceptions: Sendable {
-    public let temporary: [(name: [UInt8], until: Date)]
+    /// The local exceptions in force: Build 66's `temporaryExceptions` from these settings, or (Phase 4 Batch B) the published
+    /// exceptions that replace them (`with(local:)`).
+    public let local: LocalExceptions
     public let rebinding: [[UInt8]]
     public static let none = RuntimeExceptions(FilterSettings.Runtime(enabled: false, blockMode: .nullAddress, cacheEnabled: true))
 
     public init(_ r: FilterSettings.Runtime) {
-        temporary = r.temporaryExceptions.compactMap { e in DomainHash.normalize(e.domain).map { ($0, e.until) } }
+        local = LocalExceptions(legacy: r.temporaryExceptions)
         rebinding = r.rebindingExceptions.compactMap { DomainHash.normalize($0) }
     }
+    private init(local: LocalExceptions, rebinding: [[UInt8]]) { self.local = local; self.rebinding = rebinding }
+    /// The same settings with `local` as the local exceptions in force.
+    public func with(local: LocalExceptions) -> RuntimeExceptions { RuntimeExceptions(local: local, rebinding: rebinding) }
 
-    /// The active exception covering `name` (equal or a parent), if any. Expiry is checked here, against `now`.
+    /// The active exception covering `name` (by its match kind), if any, and when it ends (`Date.distantFuture`: permanent).
+    /// Decided at `now` on the wall clock and the continuous clock read now.
     @inline(__always) public func temporaryException(for name: [UInt8], now: @autoclosure () -> Date) -> Date? {
-        guard !temporary.isEmpty else { return nil }
-        let t = now()
-        for e in temporary where e.until > t && CompiledFilter.isSameOrBelow(name, e.name) { return e.until }
-        return nil
+        guard !local.isEmpty else { return nil }
+        var c = ExceptionClock.now(); c.wall = now()
+        return local.match(name, at: c).map { $0.until ?? .distantFuture }
     }
 
     public func rebindingExempt(_ name: [UInt8]) -> Bool { rebinding.contains { CompiledFilter.isSameOrBelow(name, $0) } }
+}
+
+extension FilterSettings.Runtime {
+    /// The settings the app publishes: these, with the routes it can vouch for. `routing` nil (routes not yet reconciled with the
+    /// extension at this launch, or since it restarted) keeps the extension's routes in force. With exceptions in the routes, the
+    /// settings' own list is only the copy an earlier version reads; it is derived from them, so the two never disagree.
+    public func publishing(routing: RoutingPolicy?, now: Date) -> Self {
+        var r = self
+        r.routing = routing
+        if let x = routing?.exceptions { r.temporaryExceptions = DomainException.legacyCopy(x, now: now) }
+        return r
+    }
 }

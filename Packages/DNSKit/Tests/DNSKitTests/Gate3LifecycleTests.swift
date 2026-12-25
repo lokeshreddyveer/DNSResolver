@@ -53,7 +53,7 @@ extension AtomicSwitchTests {
         let verified = config("Verified")
         try store.saveUpstream(verified)
         let rt = runtime(["Verified": Tagged(1), "Old": Tagged(2)], store: store)
-        let outcome = rt.start(options: config("Old").providerConfiguration)
+        let outcome = rt.start(options: config("Old").legacyProviderConfiguration)
         guard case .resolver(let c) = outcome else { Issue.record("expected a resolver"); return }
         #expect(c.displayName == "Verified", "the saved start options may be older than what was last verified")
     }

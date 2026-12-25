@@ -27,18 +27,3 @@ policy forbids (the client code remains, gated off; see `Documentation/Security/
 - Certificates are always verified. DNSCrypt certificates must carry a valid Ed25519 signature from the provider key, be inside
   their validity window, and are refreshed after 6 h at most.
 - Names and keys are never logged.
-
-## Verified on 2026-12-12 (direct queries to the resolver, with a VPN connected, so latencies include it)
-- DoQ: Quad9 (dns.quad9.net), Control D (p0). AdGuard accepted the QUIC handshake but did not answer queries, so it is not offered.
-  Google and Cloudflare do not offer DoQ.
-- DoH3: Cloudflare, Google, Quad9. AdGuard and Control D did not answer over HTTP/3 and are not offered.
-- DNSCrypt: Quad9 (filtered), AdGuard default and non-filtering (es-version 1).
-- ODoH: Cloudflare target through three relays (crypto.sx, Numa, sh2o).
-- Anonymized DNSCrypt: relay framing is tested end to end against a loopback relay and resolver. The public relays tried were
-  unreliable during the check, so none is preselected.
-
-## Tests
-`swift test` (library): stamp parser including fuzzing, RFC 8439 / draft vectors for ChaCha20, HChaCha20, Poly1305, the NaCl
-HSalsa20 vector, DNSCrypt certificates and packets, loopback DNSCrypt with and without a relay, ODoH query/response against a
-simulated target, HTTP/3 and QPACK subset, fallback behaviour, catalog validity. Opt-in live checks:
-`DNS_LIVE_PROTOCOLS=1 swift test --filter LiveProtocolTests` (talks to public resolvers, never part of the default run).

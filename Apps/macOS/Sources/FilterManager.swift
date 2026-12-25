@@ -18,7 +18,17 @@ final class FilterManager {
         var digest: String?; var readable = true
     }
 
-    var settings: FilterSettings { didSet { guard settings != oldValue else { return }; store.save(settings); settingsChanged(old: oldValue) } }
+    var settings: FilterSettings {
+        didSet { guard settings != oldValue else { return }; store.save(settings); if !quietly { settingsChanged(old: oldValue) } }
+    }
+    /// Set only while the Build 66 copy of the exceptions is written: saved, never published (the exceptions travel in the routes).
+    @ObservationIgnored private var quietly = false
+    /// Batch B: keeps `temporaryExceptions` (the copy an earlier version reads after a rollback) in step with the exceptions.
+    func mirrorLegacyExceptions(_ list: [TemporaryException]) {
+        guard settings.temporaryExceptions != list else { return }
+        quietly = true; defer { quietly = false }
+        settings.temporaryExceptions = list
+    }
     var sources: [String: SourceStatus] = [:]
     var isUpdating = false
     var message: String?
@@ -34,8 +44,10 @@ final class FilterManager {
     /// True only when the extension reports a policy at least as new as the filter that was built here; equal rule counts prove nothing.
     var activeMatchesBuilt: Bool { attribution.inSync(extensionVersion: activeVersion) }
     func extensionReported(rules: Int?, filtering: Bool, version: UInt64?) {
-        activeRules = filtering ? rules : nil
-        activeVersion = version
+        // Phase 7 Batch 7B: stored only when different, so an unchanged report does not redraw what reads them.
+        let r = filtering ? rules : nil
+        if activeRules != r { activeRules = r }
+        if activeVersion != version { activeVersion = version }
     }
     var unsupportedLines = 0
     var stats: DNSProxyStats?
@@ -80,6 +92,13 @@ final class FilterManager {
     var overlapCurrent: Bool { !overlap.isEmpty && Set(settings.activeSources.map(\.id)) == overlapIDs }
     /// Set by AppModel: true while the DNS proxy engine is the active engine.
     var proxyActive: () -> Bool = { false }
+    /// Phase 4: the domain routes in force, published inside the same versioned settings as everything else (one version, one
+    /// acknowledgement, one durable write in the extension). nil only where routes are not known (it then keeps the ones it holds).
+    var routing: () -> RoutingPolicy? = { nil }
+    /// Batch B: the exceptions the app holds (published or not yet), for the tester's preview when the DNS proxy is not asked.
+    var previewExceptions: () -> [DomainException]? = { nil }
+    /// The settings as they are published: the filter settings plus the domain routes.
+    private var publishedRuntime: FilterSettings.Runtime { settings.runtime.publishing(routing: routing(), now: Date()) }
     /// Set by AppModel: the encrypted resolver lists are downloaded through (nil: none, so nothing is downloaded).
     var listResolver: () -> DNSProxyConfiguration? = { nil }
     /// Set by AppModel: may a download that began with this resolver go on? Asked before every request and redirect and while data arrives.
@@ -94,7 +113,14 @@ final class FilterManager {
         let base = simulated ? FileManager.default.temporaryDirectory.appendingPathComponent("dnsresolver-sim", isDirectory: true)
                              : FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("DNS Resolver", isDirectory: true)
         directory = base.appendingPathComponent("lists", isDirectory: true)
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // Owner-only (0700 folders, 0600 files). Files an older build left readable are tightened once; a marker then makes
+        // every later launch one lstat. A symbolic link the user made is used as it is and never followed for a permission change.
+        try? PrivateFiles.prepareUserDirectory(base)
+        try? PrivateFiles.prepareUserDirectory(directory)
+        let tightened = PrivateFiles.secureOnce(base)
+        if tightened.ran, tightened.changed + tightened.failed > 0 {
+            _ = DiagnosticLog.shared.log(.info, "storage", "Made \(tightened.changed) saved files private to this account; \(tightened.failed) could not be changed.")
+        }
         lastGood = LastGoodFilter.load(from: directory)
         appliedPolicy = AppliedPolicyRecord.load(from: directory)
         appliedLists = AppliedListCopies.load(from: directory)
@@ -146,18 +172,24 @@ final class FilterManager {
         Set(settings.activeSources.filter { !FileManager.default.fileExists(atPath: directory.appendingPathComponent("\($0.id).txt").path) }.map(\.id))
     }
 
-    func pushRuntime() async {
-        guard !simulated, proxyActive() else { return }
-        let ticket = publishGuard.ticket(), runtime = settings.runtime
+    /// Publishes the settings (with the domain routes). Returns nil when the extension acknowledged them or a newer publication
+    /// replaced this one, otherwise why they were not acknowledged (P4-L01: nothing is sent while the DNS proxy is not in use, and that
+    /// is not an acknowledgement either).
+    @discardableResult
+    func pushRuntime() async -> String? {
+        guard !simulated, proxyActive() else { return "the DNS proxy is not running, so the settings were not sent" }
+        let ticket = publishGuard.ticket(), runtime = publishedRuntime
         switch await publisher.publish(filter: nil, runtime: runtime, ticket: ticket) {
         case .failed(let e) where e == PolicyPublisher.fullPolicyRequiredReply:
             // A45-03: the extension's saved copy of its filter is damaged, so it cannot keep it under new settings; it changed
             // nothing. The whole policy goes out instead (the reuse record no longer vouches for what it holds).
             forgetAppliedPolicy()
+            let before = publisher.lastApplied
             await rebuild(download: [])
-        case .failed(let e): message = e
-        case .applied: noteRuntimeApplied(runtime)
-        case .superseded: break
+            return publisher.lastApplied != before ? nil : (message ?? "The DNS proxy did not accept the settings.")
+        case .failed(let e): message = e; return e
+        case .applied: noteRuntimeApplied(runtime); return nil
+        case .superseded: return nil
         }
     }
 
@@ -297,7 +329,7 @@ final class FilterManager {
             } else { planUpdates() }
         }
         let active = settings.activeSources, rules = settings.userRules, segments = settings.segmentInputs, dir = directory
-        let ticket = publishGuard.ticket(), runtime = settings.runtime, known = lastGood, revision = intent.snapshot
+        let ticket = publishGuard.ticket(), runtime = publishedRuntime, known = lastGood, revision = intent.snapshot
         let wanted = download.intersection(active.map(\.id))
         refreshing = wanted
         let config = wanted.isEmpty ? nil : listResolver()
@@ -341,8 +373,9 @@ final class FilterManager {
         if let held = result.reused {
             outcome = "The DNS proxy already holds this filter; nothing was compiled or sent."
             // The extension already holds exactly this filter: nothing was compiled and no filter is sent. Settings that differ from
-            // the ones it acknowledged still go out on their own.
-            if held.runtime != runtime {
+            // the ones it acknowledged still go out on their own; settings that only leave the routes to the extension do not
+            // (Phase 7 Batch 7D: no identical publication at launch, before routes are reconciled).
+            if held.settingsDiffer(from: runtime) {
                 switch await publisher.publish(filter: nil, runtime: runtime, ticket: ticket) {
                 case .superseded: outcome = "Not sent: newer settings replaced it."; return
                 case .failed(let e) where e == PolicyPublisher.fullPolicyRequiredReply:
@@ -411,7 +444,7 @@ final class FilterManager {
         retryTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(5 * Int(pow(3.0, Double(attempt)))))   // 5 s, 15 s, 45 s, 135 s
             guard let self, !Task.isCancelled, self.proxyActive(), self.publishGuard.isCurrent(ticket) else { return }
-            let runtime = self.settings.runtime, revision = self.intent.snapshot
+            let runtime = self.publishedRuntime, revision = self.intent.snapshot
             let r = await Self.build(self.settings.activeSources, userRules: self.settings.userRules, segments: self.settings.segmentInputs, directory: self.directory, download: [], records: self.records, lastGood: self.lastGood)
             // The settings changed, a newer rebuild started, or the build is not safe to publish: it must not overwrite the newer filter.
             guard !Task.isCancelled, r.complete, !self.isUpdating, self.publishGuard.isCurrent(ticket) else { return }
@@ -583,10 +616,11 @@ final class FilterManager {
     // MARK: Statistics (on demand)
 
     func refreshStats() async {
-        guard !simulated, proxyActive() else { stats = nil; statsIssue = nil; extensionReported(rules: nil, filtering: false, version: nil); return }
+        // Phase 7 Batch 7B: values are stored only when they differ, so unchanged statistics do not redraw the screen.
+        guard !simulated, proxyActive() else { setStats(nil, issue: nil); extensionReported(rules: nil, filtering: false, version: nil); return }
         switch await client.statsResult() {
-        case .success(let s): stats = s; statsIssue = nil
-        case .failure(let e): stats = nil; statsIssue = e.description; extensionReported(rules: nil, filtering: false, version: nil); return
+        case .success(let s): setStats(s, issue: nil)
+        case .failure(let e): setStats(nil, issue: e.description); extensionReported(rules: nil, filtering: false, version: nil); return
         }
         // The same extension-confirmed snapshot the Overview uses, taken on the Filtering screen's own refresh: what is shown as active
         // is what the extension reports now, with its policy version, and is cleared when it cannot be reached.
@@ -594,6 +628,10 @@ final class FilterManager {
         case .success(let r): extensionReported(rules: r.filterRules, filtering: r.filteringEnabled, version: r.policyVersion)
         case .failure: extensionReported(rules: nil, filtering: false, version: nil)
         }
+    }
+    private func setStats(_ s: DNSProxyStats?, issue: String?) {
+        if stats != s { stats = s }
+        if statsIssue != issue { statsIssue = issue }
     }
     func resetStats() async { await client.resetStats(); await refreshStats() }
 
@@ -648,10 +686,14 @@ final class FilterManager {
         } else {
             // The preview holds the owner's rules and rule groups (the groups that apply now, by the same clock the extension uses).
             let rules = settings.userRules, runtime = settings.runtime, groups = settings.segmentInputs.filter { $0.listIDs.isEmpty }
+            let held = previewExceptions()
             result = await Task.detached(priority: .userInitiated) {
                 let filter = FilterAssembler.assemble([], userRules: rules, segments: groups).filter
                 let clock = SegmentClock(ids: filter.segments.map(\.id), activation: runtime.segmentActivation)
-                return RuleInspector.inspect(request, filter: filter, runtime: runtime, exceptions: RuntimeExceptions(runtime), source: .preview,
+                // Batch B: the app's exceptions (as the DNS proxy uses them once published), else the settings' own list.
+                let base = RuntimeExceptions(runtime)
+                let exceptions = held.map { base.with(local: LocalExceptions(exceptions: $0)) } ?? base
+                return RuleInspector.inspect(request, filter: filter, runtime: runtime, exceptions: exceptions, source: .preview,
                                              active: clock.active(at: Date()))
             }.value
         }
@@ -743,22 +785,6 @@ final class FilterManager {
             for (name, body) in listTexts where found(in: body, list: true) { out[text, default: []].append(name) }
         }
         return out
-    }
-
-    /// Allows `domain` and its subdomains for `duration` (at most 24 hours), overriding every block rule. Replaces an existing
-    /// exception for the same domain. Returns why not, or nil.
-    func addTemporaryException(_ domain: String, for duration: TimeInterval) -> String? {
-        guard let d = DomainHash.normalize(domain.trimmingCharacters(in: .whitespaces)) else { return "“\(domain)” is not a valid domain." }
-        let name = String(decoding: d, as: UTF8.self), now = Date()
-        var list = settings.temporaryExceptions.filter { $0.until > now && $0.domain != name }
-        guard list.count < FilterSettings.maxTemporaryExceptions else { return "At most \(FilterSettings.maxTemporaryExceptions) temporary exceptions at a time." }
-        list.append(.init(domain: name, until: now.addingTimeInterval(min(max(60, duration), FilterSettings.maxTemporaryDuration))))
-        settings.temporaryExceptions = list.sorted { $0.until < $1.until }
-        return nil
-    }
-    func removeTemporaryException(_ domain: String) {
-        let now = Date()
-        settings.temporaryExceptions.removeAll { $0.domain == domain || $0.until <= now }
     }
 
     /// One domain per line. Returns why the text was not taken (nothing changes then), or nil.

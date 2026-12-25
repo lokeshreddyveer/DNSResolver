@@ -4,7 +4,7 @@
 
 | Version | Supported |
 |---|---|
-| `main` and the latest baseline tag (currently `build-66`) | Yes |
+| The latest release and `main` | Yes |
 | Earlier builds | No |
 
 ## Reporting a vulnerability
@@ -33,10 +33,10 @@ them happening in a new way, or a way to close one, is welcome.
 
 ## Security design
 
-- Encrypted transports only. Plain DNS is refused by a single policy (`StrictPolicy`), and a source scan
-  (`NoPlaintextPathTests`) fails the build's tests if a system name lookup, `URLSession` or port 53 appears in the engine.
+- Encrypted transports only. Plain DNS is refused by a single policy (`StrictPolicy`), and a scan of the sources rejects any
+  system name lookup, `URLSession` or port 53 in the engine.
 - Resolvers are reached by IP address; certificates are verified for the resolver's host name, with no validation bypass in
-  release builds. Test-only certificate anchors exist in DEBUG builds only.
+  release builds. Extra certificate anchors exist in debug builds only.
 - The app and the extension check each other's code signature on the XPC channel.
 - No privileged helper, no VPN tunnel, no custom root certificates and no HTTPS interception.
 - No query logging by default; host names and URLs are logged as private.

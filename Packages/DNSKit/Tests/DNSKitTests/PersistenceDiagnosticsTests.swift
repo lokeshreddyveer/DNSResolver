@@ -5,7 +5,7 @@ import DNSCore
 @testable import DNSDiagnostics
 
 private func freshDefaults() -> UserDefaults {
-    let name = "dnsresolver.tests.\(UUID().uuidString)"
+    let name = TestPreferences.name("persistence")
     let d = UserDefaults(suiteName: name)!
     d.removePersistentDomain(forName: name)
     return d

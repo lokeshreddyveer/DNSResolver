@@ -42,7 +42,8 @@ struct ProfilesView: View {
         .padding(.horizontal, 32).padding(.vertical, 16)
         .sheet(item: $editing) { p in ProfileEditor(profile: p) { editing = nil } }
         .sheet(item: $deleting) { p in
-            DeleteProfileDialog(profile: p, confirm: { model.deleteCustom(p.id); deleting = nil }, cancel: { deleting = nil })
+            DeleteProfileDialog(profile: p, routedDomains: model.routedDomains(using: p.id),
+                                confirm: { model.deleteCustom(p.id); deleting = nil }, cancel: { deleting = nil })
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
             do {
@@ -105,7 +106,12 @@ struct ProfilesDocument: FileDocument {
     var data: Data
     init(data: Data) { self.data = data }
     init(configuration: ReadConfiguration) throws { data = configuration.file.regularFileContents ?? Data() }
-    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: data) }
+    /// The export holds resolver addresses and profile identifiers: it is written readable by this account only.
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        let w = FileWrapper(regularFileWithContents: data)
+        w.fileAttributes[FileAttributeKey.posixPermissions.rawValue] = Int(PrivateFiles.fileMode)
+        return w
+    }
 }
 
 struct ProfileEditor: View {
@@ -219,7 +225,9 @@ struct ProfileEditor: View {
             if profile.name.trimmingCharacters(in: .whitespaces).isEmpty { profile.name = e.dotHostname ?? e.providerName ?? URL(string: e.dohURL ?? "")?.host ?? "Imported resolver" }
             let host = e.dotHostname ?? e.providerName ?? URL(string: e.dohURL ?? "")?.host ?? e.addresses.first ?? ""
             let flags = [st.properties.contains(.noLogs) ? "no logs" : nil, st.properties.contains(.noFilter) ? "no filtering" : nil, st.properties.contains(.dnssec) ? "DNSSEC" : nil].compactMap { $0 }
-            stampNote = .init(text: "\(e.transport.longName) · \(host)\(flags.isEmpty ? "" : " · " + flags.joined(separator: ", ")). Review the fields, then Save.", ok: true)
+            // Phase 5 Batch D: these are the stamp publisher's statements about the resolver, not facts this app has checked.
+            let claims = flags.isEmpty ? "" : " The stamp states: " + flags.joined(separator: ", ") + "."
+            stampNote = .init(text: "\(e.transport.longName) · \(host).\(claims) Review the fields, then Save.", ok: true)
         } catch {
             stampNote = .init(text: error.localizedDescription, ok: false)
         }
@@ -237,11 +245,20 @@ struct ProfileEditor: View {
 /// Confirmation shown before a saved profile is deleted.
 struct DeleteProfileDialog: View {
     let profile: DNSProfile
+    /// Private domains answered by this profile: refused once it is deleted (never sent to another resolver).
+    var routedDomains: [String] = []
     let confirm: () -> Void
     let cancel: () -> Void
 
+    private var message: String {
+        let base = "This removes the profile from this Mac. It can’t be undone."
+        guard !routedDomains.isEmpty else { return base }
+        let shown = routedDomains.prefix(3).joined(separator: ", ") + (routedDomains.count > 3 ? " and \(routedDomains.count - 3) more" : "")
+        return base + " It answers \(shown): \(routedDomains.count == 1 ? "that domain is" : "those domains are") refused from then on, never sent to another resolver, until you choose a resolver for \(routedDomains.count == 1 ? "it" : "them") in Settings."
+    }
+
     var body: some View {
-        CinematicDialog(title: "Delete “\(profile.name)”?", message: "This removes the profile from this Mac. It can’t be undone.",
+        CinematicDialog(title: "Delete “\(profile.name)”?", message: message,
                         symbol: "trash", tone: .bad) {
             HStack(spacing: 10) {
                 Spacer()

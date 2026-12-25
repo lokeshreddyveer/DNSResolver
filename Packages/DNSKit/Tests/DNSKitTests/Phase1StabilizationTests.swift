@@ -167,10 +167,14 @@ private func ede(_ d: Data?) -> UInt16? {
         let up = Self.publicResolver()
         let p = pipeline("", up)
         p.setDiscoveredPrivateDomains(["db.corp.example", "svc.corp.example", "edge.corp.example"])
-        for (name, type) in [("cname.pub.example", UInt16(1)), ("db.pub.example", 1), ("svc.pub.example", 64), ("web.pub.example", 65), ("bad.pub.example", 65)] {
+        for (name, type) in [("cname.pub.example", UInt16(1)), ("db.pub.example", 1), ("svc.pub.example", 64), ("web.pub.example", 65)] {
             let r = await p.resolve(makeQuery(name, type: type))
             #expect(rcode(r) == 5, "\(name) must not be answered with public data")
         }
+        // Phase 5 Batch D: a TargetName that runs past its record is now an invalid reply at validation (SERVFAIL), before the private
+        // alias check is reached; it is still never answered with public data.
+        let bad = await p.resolve(makeQuery("bad.pub.example", type: 65))
+        #expect(rcode(bad) == 2 && records(bad).isEmpty, "bad.pub.example must not be answered with public data")
         let before = up.calls
         _ = await p.resolve(makeQuery("db.pub.example"))
         #expect(up.calls == before + 1, "a refused answer is not cached")
@@ -192,7 +196,8 @@ private func ede(_ d: Data?) -> UInt16? {
         #expect(rcode(await p.resolve(makeQuery("a.example"))) == 5)
         #expect(rcode(await p.resolve(makeQuery("b.example"))) == 5)
         #expect(rcode(await p.resolve(makeQuery("c.example", type: 65))) == 5)
-        #expect(rcode(await p.resolve(makeQuery("d.example", type: 65))) == 5)
+        let d = await p.resolve(makeQuery("d.example", type: 65))
+        #expect(rcode(d) == 2 && records(d).isEmpty, "Phase 5 Batch D: the malformed answer is invalid at validation (SERVFAIL)")
         // Where the substituted name is not private, the same answer is delivered (a removed private domain stays private for a
         // hold-down period, so a fresh pipeline shows it).
         let open = pipeline("||b.example^$dnsrewrite=go-dname.pub.example\n", up)
@@ -252,16 +257,21 @@ private func ede(_ d: Data?) -> UInt16? {
         let seen = Seen()
         let up = MockUpstream { q in seen.add(q); return answer(q, [(1, [192, 0, 2, 4])]) }
         let p = pipeline("||old.example^$dnsrewrite=new.example\n", up)
-        // RD, CD and DO set, with Client Subnet: all travel.
+        // RD, CD and DO set: all travel. Phase 5 Batch D (owner decision D3): a Client Subnet carrying an address no longer travels;
+        // a zero-prefix request ("do not use my address", RFC 7871 §7.1.2) does. Build 76: the IPv4 zero-prefix request takes the
+        // removed subnet's place; an app's own request (here IPv6) travels as it is.
         let ecs: [UInt8] = [0, 8, 0, 7, 0, 1, 24, 0, 192, 0, 2]
         _ = await p.resolve(ednsQuery("old.example", flags: 0x0110, dnssecOK: true, options: ecs))
         let a = try #require(seen.last)
-        #expect(a.flags & 0x0110 == 0x0110 && a.dnssecOK && a.ednsPresent && a.clientSubnet == [0, 1, 24, 0, 192, 0, 2] && a.qclass == 1)
+        #expect(a.flags & 0x0110 == 0x0110 && a.dnssecOK && a.ednsPresent && a.clientSubnet == [0, 1, 0, 0] && a.qclass == 1)
+        _ = await p.resolve(ednsQuery("old.example", flags: 0x0110, dnssecOK: true, options: [0, 8, 0, 4, 0, 2, 0, 0]))
+        let z = try #require(seen.last)
+        #expect(z.clientSubnet == [0, 2, 0, 0] && z.dnssecOK)
         // No RD, no CD, no EDNS: none is added.
         _ = await p.resolve(makeQuery("old.example", type: 28).replacingFlags(0x0000))
         let b = try #require(seen.last)
         #expect(b.flags & 0x0110 == 0 && !b.ednsPresent && !b.dnssecOK && b.qtype == 28)
-        #expect(up.calls == 2)
+        #expect(up.calls == 3)
     }
 
     @Test func unusualQueriesAreRefusedNotRewrittenOrForwarded() async {

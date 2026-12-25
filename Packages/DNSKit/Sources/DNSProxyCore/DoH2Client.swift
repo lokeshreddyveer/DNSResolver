@@ -104,6 +104,7 @@ final class DoH2Session: @unchecked Sendable {
         sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, serverName)
         sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "h2")
         sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "http/1.1")
+        TLSPolicy.applyTCP(tls.securityProtocolOptions)
         #if DEBUG
         // Test builds only: validate against the given anchors instead of the system's, but still as a full TLS server check for
         // `serverName` (chain, validity, name). Not compiled into a release build, and production callers never pass anchors.

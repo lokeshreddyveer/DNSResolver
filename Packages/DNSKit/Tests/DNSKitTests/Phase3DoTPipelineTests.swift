@@ -32,12 +32,15 @@ import DNSCore
         private let behavior: Behavior, firstConnectionOnly: Bool
         private let lock = NSLock()
         private var _connections = 0, _open = 0, _queries = 0, _maxOutstanding = 0, _ids: [UInt16] = []
+        private var _received: [Data] = []
         private let queue = DispatchQueue(label: "loopback.dot")
         var connections: Int { lock.withLock { _connections } }
         var openConnections: Int { lock.withLock { _open } }
         var queries: Int { lock.withLock { _queries } }
         var maxOutstanding: Int { lock.withLock { _maxOutstanding } }
         var ids: [UInt16] { lock.withLock { _ids } }
+        /// Every query exactly as it arrived (Phase 5 Batch D: what the resolver sees on the wire).
+        var received: [Data] { lock.withLock { _received } }
 
         init(_ behavior: Behavior, firstConnectionOnly: Bool = false) throws {
             self.behavior = behavior; self.firstConnectionOnly = firstConnectionOnly
@@ -79,7 +82,7 @@ import DNSCore
         }
         private func handle(_ q: Data, _ s: Conn) {
             s.received += 1; s.outstanding += 1
-            lock.withLock { _queries += 1; _ids.append(DNSMessage.id(q) ?? 0); _maxOutstanding = max(_maxOutstanding, s.outstanding) }
+            lock.withLock { _queries += 1; _ids.append(DNSMessage.id(q) ?? 0); _received.append(q); _maxOutstanding = max(_maxOutstanding, s.outstanding) }
             let b = firstConnectionOnly && s.index > 1 ? .answer : behavior
             let delay = Self.delay(q)
             switch b {

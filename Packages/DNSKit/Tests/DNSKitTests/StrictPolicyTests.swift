@@ -25,7 +25,7 @@ extension StrictPolicyTests {
         #expect(DNSProxyConfiguration(profile: DNSProfile(name: "p", endpoint: plain)) == nil)
         // a stored or pushed configuration with a refused transport is rejected, including as a fallback
         let c = DNSProxyConfiguration(displayName: "x", serverName: "", addresses: ["9.9.9.9"], port: 53, transport: .cleartext)
-        #expect(!c.isPermitted && DNSProxyConfiguration(providerConfiguration: c.providerConfiguration) == nil)
+        #expect(!c.isPermitted && DNSProxyConfiguration(providerConfiguration: c.legacyProviderConfiguration) == nil)
         var ok = try #require(DNSProxyConfiguration(profile: DNSProfile(name: "d", endpoint: .dot("dns.quad9.net", bootstrap: ["9.9.9.9"]))))
         #expect(ok.isPermitted)
         ok.fallback = [c]

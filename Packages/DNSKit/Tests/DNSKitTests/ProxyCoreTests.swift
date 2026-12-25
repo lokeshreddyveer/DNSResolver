@@ -37,11 +37,11 @@ private let exampleQuery = Data([0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0,
     @Test func configurationRoundTripsThroughProviderConfiguration() throws {
         let p = DNSProfile(name: "Cloudflare", endpoint: .dot("one.one.one.one", bootstrap: ["1.1.1.1"]))
         let c = try #require(DNSProxyConfiguration(profile: p))
-        let back = try #require(DNSProxyConfiguration(providerConfiguration: c.providerConfiguration))
+        let back = try #require(DNSProxyConfiguration(providerConfiguration: c.legacyProviderConfiguration))
         #expect(back == c)
         let doh = try #require(DNSProxyConfiguration(profile: DNSProfile(name: "x", endpoint: .doh("https://x.example/dns-query", bootstrap: ["1.1.1.1"]))))
         #expect(doh.transport == .https && doh.serverName == "x.example" && doh.path == "/dns-query" && doh.port == 443)
-        #expect(DNSProxyConfiguration(providerConfiguration: doh.providerConfiguration) == doh)
+        #expect(DNSProxyConfiguration(providerConfiguration: doh.legacyProviderConfiguration) == doh)
         let dot = try #require(DNSProxyConfiguration(profile: DNSProfile(name: "p", endpoint: .dot("dns.test.example", bootstrap: ["9.9.9.9"]))))
         #expect(dot.transport == .tls && dot.port == 853)
         #expect(DNSProxyConfiguration(profile: DNSProfile(name: "x", endpoint: .doh("https://x/dns-query"))) == nil)   // no bootstrap address

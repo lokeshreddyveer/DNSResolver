@@ -25,10 +25,7 @@ import Testing
         func listener(_ l: NSXPCListener, shouldAcceptNewConnection c: NSXPCConnection) -> Bool {
             let n = lock.withLock { _accepted += 1; return _accepted }
             if dropAll || n <= dropFirst { c.resume(); c.invalidate(); return true }     // simulated crash: accept then vanish
-            c.exportedInterface = NSXPCInterface(with: DNSProxyControlProtocol.self)
-            c.exportedObject = runtime
-            c.resume()
-            return true
+            return runtime.listener(l, shouldAcceptNewConnection: c)      // as the extension does: exported runtime, connection handlers
         }
         func client() -> ProxyControlClient { let ep = listener.endpoint; return ProxyControlClient(testConnection: { NSXPCConnection(listenerEndpoint: ep) }) }
     }

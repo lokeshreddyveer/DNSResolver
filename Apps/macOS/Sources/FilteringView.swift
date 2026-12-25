@@ -2,12 +2,15 @@ import AppKit
 import DNSFilterCore
 import DNSProxyCore
 import DesignSystem
+import PlatformMacOS
 import SwiftUI
 import UniformTypeIdentifiers
 
 /// Compact local-filtering overview. Lists, custom rules and advanced options live in `FilterListsView`.
 struct FilteringView: View {
     @Environment(AppModel.self) private var model
+    /// Phase 7 Batch 7B: whether this screen's window can be seen (closed, minimised, hidden, on another Space or covered: false).
+    @State private var windowVisible = true
     @State private var showLists = false
     @State private var pendingPreset: FilterPreset?
 
@@ -34,10 +37,15 @@ struct FilteringView: View {
             .padding(.horizontal, 32).padding(.top, 8).padding(.bottom, 20)
         }
         .scrollEdgeFade()
-        .task(id: engineReady) {
-            // Statistics are read while this screen is visible; no background polling otherwise.
+        .background(WindowVisibilityReader(visible: $windowVisible))
+        .task(id: engineReady && windowVisible) {
+            // Statistics are read while this screen shows in a window someone can see; no background polling otherwise (Phase 7
+            // Batch 7B: not while the window is closed, minimised, hidden or covered either). Without the DNS proxy there is nothing
+            // to read: one pass clears the statistics, and the task starts again when the proxy carries DNS.
+            guard windowVisible else { return }
             while !Task.isCancelled {
                 await f.refreshStats()
+                guard engineReady, windowVisible else { return }
                 try? await Task.sleep(for: .seconds(2))
             }
         }
@@ -246,6 +254,14 @@ struct FilterListsView: View {
     @State private var testAnswer = ""
     @State private var exceptionDomain = ""
     @State private var exceptionError: String?
+    @State private var exceptionKind: DomainException.Kind = .local
+    @State private var exceptionMatch: DomainRoute.Match = .domainAndSubdomains
+    @State private var exceptionTarget = ""
+    @State private var customAmount = 2
+    @State private var customUnit: DurationUnit = .hours
+    /// Bumped when the system clock is changed, so the exception list is worked out again (P4-ABC-08).
+    @State private var clockChanges = 0
+    @State private var showCustomDuration = false
     @State private var rebindingText = ""
     @State private var rebindingError: String?
     @State private var heldError: String?
@@ -788,7 +804,7 @@ struct FilterListsView: View {
 
     @ViewBuilder private var testTab: some View {
         card("Test a name") { tester }
-        card("Temporary exceptions") { temporaryExceptions }
+        card("Exceptions") { exceptionsCard }
     }
 
     // MARK: Options tab
@@ -816,7 +832,7 @@ struct FilterListsView: View {
         card("Local network") {
             Toggle("Rebinding protection (optional)", isOn: $f.settings.rebindingProtection).toggleStyle(TrailingSwitchStyle())
                 .accessibilityIdentifier("rebindingProtection")
-            note("Off by default. When on, an answer from the public resolver that points to this Mac or your local network (\(RebindingRanges.description)) is replaced by “no data”, so a website cannot use DNS to reach devices on your network. Private domains answered by your own encrypted resolvers, local names (.local, home.arpa) and rewrites are not affected. Names that should resolve to local addresses (for example plex.direct) go below, one per line, and cover their subdomains.")
+            note("Off by default. When on, an answer from the public resolver that points to this Mac or your local network (\(RebindingRanges.description)) is replaced by “no data”, so a website cannot use DNS to reach devices on your network. Routes that accept private addresses (Settings → Domain routing), local names (.local, home.arpa) and rewrites are not affected. Names that should resolve to local addresses (for example plex.direct) go below, one per line, and cover their subdomains.")
             if f.settings.rebindingProtection {
                 TextEditor(text: $rebindingText)
                     .font(.system(size: 12, design: .monospaced)).scrollContentBackground(.hidden)
@@ -899,11 +915,27 @@ struct FilterListsView: View {
                 if others.count > 5 { note("and \(others.count - 5) more") }
             }
             if i.responseDependent { note("Depends on the answer: add an answer above to test it.") }
+            if let route = i.route { note(Self.routeText(route)) }
             note(i.source == .activePolicy ? "Policy version \(i.policyVersion.map(String.init) ?? "—")\(i.policyDigest.map { " · " + $0.prefix(12) } ?? "") in the DNS proxy." : "Preview from your own rules (the DNS proxy is not running).")
         }
         .padding(10).frame(maxWidth: .infinity, alignment: .leading)
         .background(.black.opacity(0.2), in: RoundedRectangle(cornerRadius: 10))
         .accessibilityElement(children: .combine).accessibilityIdentifier("testResult")
+    }
+
+    /// Phase 4: where the DNS proxy would send the name (simulated; nothing is sent).
+    static func routeText(_ r: RouteExplanation) -> String {
+        let via = r.fromException == true
+            ? " because of an exception" + (r.exceptionUntil.map { " until \($0.formatted(date: .omitted, time: .shortened))" } ?? "")
+            : r.matchedDomain.map { " (route for \($0))" } ?? ""
+        switch r.kind {
+        case .mainResolver: return "Sent to your main resolver."
+        case .publicRoute: return "Sent to \(r.resolverName ?? "another encrypted resolver")\(via)."
+        case .privateNetwork: return "Sent to \(r.resolverName ?? "the private network’s encrypted resolver")\(via)."
+        case .localZone: return "Answered on this Mac (\(r.matchedDomain ?? "a local zone"))."
+        case .privateWithoutResolver: return "Refused: a private domain with no encrypted resolver. Nothing is sent."
+        case .unavailable: return "Refused: the resolver chosen for \(r.matchedDomain ?? "this domain") is not available. Nothing is sent elsewhere."
+        }
     }
 
     private func ruleLine(_ label: String, _ m: RuleMatch, _ from: [String]?, known: Bool) -> some View {
@@ -926,31 +958,166 @@ struct FilterListsView: View {
         }
     }
 
-    @ViewBuilder private var temporaryExceptions: some View {
-        let now = Date()
-        let active = f.settings.temporaryExceptions.filter { $0.until > now }
-        ForEach(active) { e in
-            HStack {
-                Text(e.domain).font(.system(size: 12, design: .monospaced)).lineLimit(1)
-                Spacer()
-                Text("until \(e.until.formatted(date: .omitted, time: .shortened))").font(.system(size: 11)).foregroundStyle(.white.opacity(0.6))
-                Button { f.removeTemporaryException(e.domain) } label: { Image(systemName: "xmark.circle") }.buttonStyle(QuietButtonStyle())
-                    .accessibilityLabel("Remove the exception for \(e.domain)")
+    // MARK: Exceptions (Phase 4 Batch B)
+
+    static let exceptionDurations: [(String, TimeInterval?)] = [
+        ("5 minutes", 300), ("15 minutes", 900), ("1 hour", 3600), ("8 hours", 28_800), ("24 hours", 86_400), ("7 days", 604_800), ("Until removed", nil),
+    ]
+    /// A custom length: a number and a unit, from one minute to 30 days (the editor refuses anything outside that range).
+    enum DurationUnit: String, CaseIterable, Identifiable {
+        case minutes, hours, days
+        var id: String { rawValue }
+        var seconds: TimeInterval { switch self { case .minutes: 60; case .hours: 3600; case .days: 86_400 } }
+        var range: ClosedRange<Int> { switch self { case .minutes: 1...1440; case .hours: 1...720; case .days: 1...30 } }
+        func spoken(_ n: Int) -> String {
+            switch self {
+            case .minutes: n == 1 ? "1 minute" : "\(n) minutes"
+            case .hours: n == 1 ? "1 hour" : "\(n) hours"
+            case .days: n == 1 ? "1 day" : "\(n) days"
             }
         }
-        HStack(spacing: 8) {
-            TextField("domain to allow for a while", text: $exceptionDomain).textFieldStyle(CinematicFieldStyle()).accessibilityLabel("Domain to allow for a while").accessibilityIdentifier("exceptionDomain").technicalTextInput()
-            Menu("Allow for…") {
-                ForEach([("15 minutes", 900.0), ("1 hour", 3600.0), ("8 hours", 28_800.0), ("24 hours", 86_400.0)], id: \.1) { label, secs in
-                    Button(label) { exceptionError = f.addTemporaryException(exceptionDomain, for: secs); if exceptionError == nil { exceptionDomain = "" } }
+    }
+    static func kindTitle(_ k: DomainException.Kind) -> String {
+        switch k { case .local: "Allow past my filters"; case .upstream: "Use another resolver"; case .combined: "Both" }
+    }
+    static func matchTitle(_ m: DomainRoute.Match) -> String {
+        switch m { case .domainAndSubdomains: "Domain and subdomains"; case .exact: "Exact name only"; case .subdomainsOnly: "Subdomains only" }
+    }
+
+    /// The exceptions, refreshed exactly when each one ends (one update per expiry; no polling). The DNS proxy ends each one on
+    /// its own, whatever this view shows.
+    @ViewBuilder private var exceptionsCard: some View {
+        // Every future end is scheduled up front: the schedule is built when the exceptions change, not when one ends. The first
+        // entry is now: without it the first pass is drawn for the earliest future end, which hid every exception.
+        // P4-ABC-08, P4-R05: each end is the one the DNS proxy enforces, from its status report (`exceptionTerms`: what it has in force,
+        // an exception from an earlier boot as anchored after the restart); for an exception the report does not cover yet, the one it
+        // will keep (`shownEnd`: in this boot the continuous clock's count from now). Never the wall-clock time saved with the
+        // exception, so a clock that was set back or forward shows the real end. A change of the system clock rebuilds the schedule
+        // (`clockChanges`, from the system's notification); the report is asked for once when the exceptions change. Nothing is polled.
+        let _ = clockChanges
+        let reading = ExceptionClock.now()
+        // Phase 7 Batch 7G: the rule is `ExceptionEnds`, which also says when an end is only the app's estimate (an exception made
+        // before the Mac restarted, before the DNS proxy has reported it).
+        let ends = ExceptionEnds.shown(model.exceptions, terms: model.proxyReport?.exceptionTerms, at: reading)
+        TimelineView(.explicit([reading.wall] + ends.values.compactMap(\.end).filter { $0 < .distantFuture }.sorted())) { context in
+            VStack(alignment: .leading, spacing: 6) {
+                let shown = model.exceptions.filter { x in ends[x.id]?.end.map { $0 > context.date } ?? false }
+                if shown.isEmpty {
+                    Text("No exceptions.").font(.system(size: 12)).foregroundStyle(.white.opacity(0.5))
+                }
+                ForEach(shown) { x in exceptionRow(x, end: ends[x.id]?.end, confirmed: ends[x.id]?.confirmed ?? true) }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemClockDidChange)) { _ in clockChanges &+= 1 }
+        .task(id: model.exceptions.map(\.id)) {
+            if model.exceptions.contains(where: { $0.expiry != nil }) { await model.refreshProxyReport() }
+        }
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                TextField("domain", text: $exceptionDomain).textFieldStyle(CinematicFieldStyle())
+                    .accessibilityLabel("Domain for the exception").accessibilityIdentifier("exceptionDomain").technicalTextInput()
+                Picker("Applies to", selection: $exceptionMatch) {
+                    ForEach(DomainRoute.Match.allCases, id: \.self) { Text(Self.matchTitle($0)).tag($0) }
+                }
+                .labelsHidden().fixedSize().accessibilityLabel("Which names the exception covers").accessibilityIdentifier("exceptionMatch")
+            }
+            HStack(spacing: 8) {
+                Picker("Exception", selection: $exceptionKind) {
+                    ForEach(DomainException.Kind.allCases, id: \.self) { Text(Self.kindTitle($0)).tag($0) }
+                }
+                .labelsHidden().fixedSize().accessibilityLabel("What the exception does").accessibilityIdentifier("exceptionKind")
+                if exceptionKind != .local {
+                    Picker("Resolver", selection: $exceptionTarget) {
+                        Text("Choose a resolver").tag("")
+                        ForEach(model.exceptionTargets, id: \.key) { t in Text(t.name).tag(t.key) }
+                    }
+                    .labelsHidden().fixedSize().accessibilityLabel("Encrypted resolver for the exception").accessibilityIdentifier("exceptionTarget")
+                }
+                Spacer(minLength: 0)
+                Menu("Add for…") {
+                    ForEach(Self.exceptionDurations, id: \.0) { label, secs in Button(label) { addException(for: secs) } }
+                    Divider()
+                    Button("Custom…") { showCustomDuration = true }
+                }
+                .menuStyle(.borderlessButton).fixedSize()
+                .padding(.horizontal, 14).frame(height: Metrics.buttonHeight).background(Capsule().fill(.white.opacity(0.08)))
+                .disabled(!canAddException).accessibilityIdentifier("addException")
+            }
+            if showCustomDuration {
+                HStack(spacing: 8) {
+                    TextField("Length", value: $customAmount, format: .number).textFieldStyle(CinematicFieldStyle()).frame(width: 64)
+                        .monospacedDigit().accessibilityLabel("Custom length").accessibilityIdentifier("exceptionCustomAmount")
+                    Stepper("Custom length", value: $customAmount, in: customUnit.range).labelsHidden()
+                        .accessibilityValue(customUnit.spoken(customAmount)).accessibilityIdentifier("exceptionCustomStepper")
+                    Picker("Unit", selection: $customUnit) { ForEach(DurationUnit.allCases) { Text($0.rawValue).tag($0) } }
+                        .labelsHidden().fixedSize().accessibilityLabel("Unit of the custom length").accessibilityIdentifier("exceptionCustomUnit")
+                    Button("Add") { addException(for: TimeInterval(customAmount) * customUnit.seconds); showCustomDuration = false }
+                        .buttonStyle(QuietButtonStyle()).disabled(!canAddException || !customUnit.range.contains(customAmount))
+                        .accessibilityLabel("Add the exception for \(customUnit.spoken(customAmount))").accessibilityIdentifier("addExceptionCustom")
+                    Button("Cancel") { showCustomDuration = false }.buttonStyle(QuietButtonStyle()).accessibilityIdentifier("cancelExceptionCustom")
+                }
+                .onChange(of: customUnit) { _, unit in customAmount = min(max(customAmount, unit.range.lowerBound), unit.range.upperBound) }
+                Text("From 1 minute to 30 days.").font(.system(size: 10)).foregroundStyle(.white.opacity(0.5))
+            }
+        }
+        if let message = exceptionError ?? model.exceptionMessage {
+            Text(message).font(.system(size: 11)).foregroundStyle(Tone.bad.color).fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("exceptionMessage")
+        }
+        note("Allow past my filters overrides every block rule for the names it covers; rebinding protection still applies. Use another resolver sends those names, encrypted, to the resolver you choose (checked first); its answers are still filtered. An exception never covers a whole public suffix (such as co.uk), never applies inside a private network or a VPN’s domains, and ends on time across sleep, app restarts and clock changes. After the Mac itself restarts, the DNS proxy takes the time left from the clock, never from earlier than the latest time it had already seen, so a clock set back while the Mac was off can lengthen an exception by at most that much. If the DNS proxy cannot read the saved end times after a restart, exceptions made before the restart end at once rather than run on. The end shown is the one the DNS proxy enforces; until it has reported one made before a restart, the end is marked as not confirmed. Nothing is sent elsewhere when a resolver fails.")
+    }
+
+    @ViewBuilder private func exceptionRow(_ x: DomainException, end: Date?, confirmed: Bool) -> some View {
+        let refused = model.refusedExceptions[x.id]
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            // The description is one spoken element; the remove button stays its own control.
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(x.match == .subdomainsOnly ? "*.\(x.domain)" : x.domain).font(.system(size: 12, design: .monospaced)).lineLimit(1).truncationMode(.middle)
+                    Text(exceptionSummary(x)).font(.system(size: 11)).foregroundStyle(.white.opacity(0.6)).lineLimit(2)
+                    if let refused { Text("Not in use: \(refused)").font(.system(size: 11)).foregroundStyle(Tone.warn.color).fixedSize(horizontal: false, vertical: true) }
+                    // P4-R09: what queries showed of its resolver, apart from the exception being applied (no probe is made).
+                    if refused == nil, let key = x.target, case let reach = model.routeReachability(key), let line = reach.summary {
+                        Text(line).font(.system(size: 11)).foregroundStyle(reach.isFailing ? Tone.warn.color : .white.opacity(0.6))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer()
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(end.flatMap { $0 == .distantFuture ? nil : "until \($0.formatted(date: Calendar.current.isDateInToday($0) ? .omitted : .abbreviated, time: .shortened))" } ?? "until removed")
+                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.6))
+                    if !confirmed {
+                        Text("Not confirmed by the DNS proxy yet").font(.system(size: 10)).foregroundStyle(.white.opacity(0.5))
+                            .accessibilityIdentifier("exceptionEndUnconfirmed.\(x.domain)")
+                    }
                 }
             }
-            .menuStyle(.borderlessButton).fixedSize()
-            .padding(.horizontal, 14).frame(height: Metrics.buttonHeight).background(Capsule().fill(.white.opacity(0.08)))
-            .disabled(exceptionDomain.trimmingCharacters(in: .whitespaces).isEmpty).accessibilityIdentifier("addException")
+            .accessibilityElement(children: .combine).accessibilityIdentifier("exception.\(x.domain)")
+            Button { Task { await model.removeException(id: x.id) } } label: { Image(systemName: "xmark.circle") }.buttonStyle(QuietButtonStyle())
+                .accessibilityLabel("Remove the exception for \(x.domain)").accessibilityIdentifier("removeException.\(x.domain)")
         }
-        if let exceptionError { Text(exceptionError).font(.system(size: 11)).foregroundStyle(Tone.bad.color) }
-        note("Allows the domain and its subdomains, overriding every block rule, until the time shown. Expired exceptions simply stop applying. Rebinding protection still applies.")
+    }
+
+    private func exceptionSummary(_ x: DomainException) -> String {
+        let scope = x.match == .exact ? "This name only" : x.match == .subdomainsOnly ? "Names below it" : "With its subdomains"
+        let resolver = x.target.map { model.targetName($0) } ?? ""
+        switch x.kind {
+        case .local: return "\(scope) · allowed past your filters"
+        case .upstream: return "\(scope) · answered by \(resolver)"
+        case .combined: return "\(scope) · allowed, answered by \(resolver)"
+        }
+    }
+
+    private var canAddException: Bool {
+        !exceptionDomain.trimmingCharacters(in: .whitespaces).isEmpty && (exceptionKind == .local || !exceptionTarget.isEmpty)
+    }
+    private func addException(for duration: TimeInterval?) {
+        let domain = exceptionDomain, match = exceptionMatch, kind = exceptionKind, target = exceptionTarget.isEmpty ? nil : exceptionTarget
+        exceptionError = nil
+        Task {
+            await model.addException(domain: domain, match: match, kind: kind, target: target, duration: duration)
+            if model.exceptionMessage == nil { exceptionDomain = "" }
+        }
     }
 
     private func add() {

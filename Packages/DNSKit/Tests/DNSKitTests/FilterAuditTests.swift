@@ -92,7 +92,7 @@ import Testing
     }
 
     @Test func unreadableFilterSettingsAreBackedUp() {
-        let d = UserDefaults(suiteName: "audit.filter.\(UUID().uuidString)")!
+        let d = UserDefaults(suiteName: TestPreferences.name("audit-filter"))!
         d.set(Data("not json".utf8), forKey: "filter.settings.v1")
         _ = FilterSettingsStore(defaults: d).load()
         #expect(d.data(forKey: "filter.settings.v1.unreadable-backup") != nil)

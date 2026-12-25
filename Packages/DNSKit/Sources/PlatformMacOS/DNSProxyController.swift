@@ -38,6 +38,7 @@ public final class DNSProxyController: NSObject, OSSystemExtensionRequestDelegat
     /// Submits the activation request. Returns when the extension is installed; `.needsApproval` is reported
     /// through the event handler while the user approves it in System Settings.
     public func activateExtension() async throws {
+        guard AppIdentity.isProductionBuild else { throw DNSPlatformError.failed(AppIdentity.testBuildRefusal) }
         // One activation request at a time. A second caller joins the one in flight and gets its result; it neither replaces it
         // (the first caller used to be cancelled while macOS went on with the request) nor submits a duplicate.
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
@@ -85,11 +86,13 @@ public final class DNSProxyController: NSObject, OSSystemExtensionRequestDelegat
 
     // MARK: Proxy configuration
 
-    /// What the system currently has saved as the proxy's configuration (nil protocol = nothing saved).
-    public func savedConfiguration() async -> DNSProxyConfiguration.Saved {
-        let m = NEDNSProxyManager.shared()
-        guard (try? await m.loadFromPreferences()) != nil, let p = m.providerProtocol as? NEDNSProxyProviderProtocol else { return .none }
-        return DNSProxyConfiguration.inspect(providerConfiguration: p.providerConfiguration)
+    /// The only proxy protocol the app saves (P5-15): the extension's identifier and the allowlisted values, never a resolver.
+    /// macOS keeps it in a file every local account can read; the resolver lives in the extension's root-only store.
+    public static func makeProtocol() -> NEDNSProxyProviderProtocol {
+        let p = NEDNSProxyProviderProtocol()
+        p.providerBundleIdentifier = extensionBundleID
+        p.providerConfiguration = SystemProxyConfiguration.values
+        return p
     }
 
     /// Starts the proxy with `config`. Returns false, changing nothing, when the proxy turns out to be running already and no
@@ -99,6 +102,7 @@ public final class DNSProxyController: NSObject, OSSystemExtensionRequestDelegat
     public func enable(_ config: DNSProxyConfiguration, forceRestart: Bool = false) async throws -> Bool {
         // Never save or start a resolver the policy refuses: a start with one is refused by the extension anyway.
         guard config.isPermitted else { throw DNSPlatformError.invalid(StrictPolicy.refusal(for: config.transport) ?? "This resolver is not supported.") }
+        guard AppIdentity.isProductionBuild else { throw DNSPlatformError.failed(AppIdentity.testBuildRefusal) }
         let m = NEDNSProxyManager.shared()
         try await m.loadFromPreferences()
         switch ProxyRecovery.startDecision(enabledNow: m.isEnabled && m.providerProtocol != nil, forceRestart: forceRestart) {
@@ -123,11 +127,10 @@ public final class DNSProxyController: NSObject, OSSystemExtensionRequestDelegat
         }
         let started = ProxySignal(ProxyLifecycle.started)
         let wasRunning = m.isEnabled
-        let p = NEDNSProxyProviderProtocol()
-        p.providerBundleIdentifier = Self.extensionBundleID
-        p.providerConfiguration = config.providerConfiguration
-        m.providerProtocol = p
-        m.localizedDescription = "DNS Resolver · \(config.displayName)"
+        // No resolver goes to macOS: the extension starts from its own saved resolver, or waits (refusing lookups) for the
+        // verified switch the caller sends over the control channel right after this start.
+        m.providerProtocol = Self.makeProtocol()
+        m.localizedDescription = SystemProxyConfiguration.description
         m.isEnabled = true
         try await m.saveToPreferences()
         // A start is expected whenever the proxy was off or was just switched off; wait for it so the caller knows the new
@@ -136,22 +139,26 @@ public final class DNSProxyController: NSObject, OSSystemExtensionRequestDelegat
         return true
     }
 
-    /// Stores `config` as the saved configuration without switching the proxy off or on (a running session only receives an
-    /// "update configuration" and keeps running). Used after the resolver was already replaced in place, so a reboot or restart
-    /// starts with the same resolver.
-    public func saveConfiguration(_ config: DNSProxyConfiguration) async throws {
+    /// Replaces a saved configuration that still holds more than the allowlist (one saved by Build 74 or earlier carries the
+    /// whole resolver) with the minimal one, through the supported API: the system rewrites its copy. The proxy is not switched off
+    /// or on; a running session only receives an "update configuration" and keeps running. Called only once the extension has
+    /// confirmed that its own store holds the resolver, so the next start does not depend on the copy being removed.
+    /// Returns true when something was rewritten.
+    @discardableResult
+    public func minimizeSavedConfiguration() async throws -> Bool {
+        guard AppIdentity.isProductionBuild else { return false }
         let m = NEDNSProxyManager.shared()
         try await m.loadFromPreferences()
-        guard m.isEnabled else { return }
-        let p = NEDNSProxyProviderProtocol()
-        p.providerBundleIdentifier = Self.extensionBundleID
-        p.providerConfiguration = config.providerConfiguration
-        m.providerProtocol = p
-        m.localizedDescription = "DNS Resolver · \(config.displayName)"
+        guard let p = m.providerProtocol else { return false }
+        guard SystemProxyConfiguration.needsMinimizing(p.providerConfiguration, savedDescription: m.localizedDescription) else { return false }
+        m.providerProtocol = Self.makeProtocol()
+        m.localizedDescription = SystemProxyConfiguration.description
         try await m.saveToPreferences()
+        return true
     }
 
     public func disable() async throws {
+        guard AppIdentity.isProductionBuild else { throw DNSPlatformError.failed(AppIdentity.testBuildRefusal) }
         let m = NEDNSProxyManager.shared()
         try await m.loadFromPreferences()
         guard m.providerProtocol != nil else { return }
@@ -161,6 +168,7 @@ public final class DNSProxyController: NSObject, OSSystemExtensionRequestDelegat
 
     /// nil when no proxy configuration exists; otherwise whether it is enabled.
     public func isEnabled() async -> Bool? {
+        guard AppIdentity.isProductionBuild else { return nil }
         let m = NEDNSProxyManager.shared()
         guard (try? await m.loadFromPreferences()) != nil, m.providerProtocol != nil else { return nil }
         return m.isEnabled

@@ -1,4 +1,28 @@
+import AppKit
 import XCTest
+
+/// Build 68 re-audit, item 5: a cold launch can report the app running in the foreground before SwiftUI has created its window (the
+/// Build 68 full-suite run found only the menu bar 0.9 s after launch, and the window about 3 s later, so the first click failed).
+/// Every launch waits for the main window itself (identifier "main", the app's `Window` scene) before any control is used. The
+/// window reports itself disabled to accessibility even when it is ready, so only its existence is awaited; the wait returns as soon
+/// as it appears.
+@MainActor func waitForMainWindow(_ app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
+    XCTAssertTrue(app.windows["main"].waitForExistence(timeout: 10), "the main window did not appear after launch", file: file, line: line)
+}
+
+/// The app every simulated test drives: the test build next to this runner (identifier com.dnsresolver.test), never the installed
+/// app. Checked before each launch; a target carrying the shipped identifier, or one under /Applications, stops the run before
+/// anything is clicked. Only `LiveTests` addresses the installed app, by path, and only with DNS_LIVE_TESTS=1.
+let testBundleID = "com.dnsresolver.test", installedBundleID = "com.dnsresolver.app"
+var testBuildURL: URL { Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("DNS Resolver.app") }
+@MainActor func testBuildApp() -> XCUIApplication {
+    let id = Bundle(url: testBuildURL)?.bundleIdentifier
+    guard id == testBundleID, !testBuildURL.path.hasPrefix("/Applications/") else {
+        XCTFail("UI tests must drive the test build: \(testBuildURL.path) is \(id ?? "missing")")
+        fatalError("refusing to drive a build that is not the test build")
+    }
+    return XCUIApplication()
+}
 
 /// Runs against the Debug build in simulated mode (DNSRESOLVER_MOCK=1): no real DNS change is possible.
 @MainActor final class DNSResolverUITests: XCTestCase {
@@ -6,7 +30,7 @@ import XCTest
 
     override func setUpWithError() throws {
         continueAfterFailure = false
-        app = XCUIApplication()
+        app = testBuildApp()
         app.launchEnvironment["DNSRESOLVER_MOCK"] = "1"
         app.launchEnvironment["DNSRESOLVER_RESET_SIMULATED"] = "1"   // start from an empty simulated store
         if let w = ProcessInfo.processInfo.environment["DNSRESOLVER_WINDOW"] { app.launchEnvironment["DNSRESOLVER_WINDOW"] = w }
@@ -18,6 +42,7 @@ import XCTest
         // macOS can start the app in the background; elements are disabled until it is frontmost.
         app.activate()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        waitForMainWindow(app)
     }
 
     override func tearDown() { app.terminate() }
@@ -55,6 +80,27 @@ import XCTest
         XCTAssertEqual(statusText(), "System DNS")
     }
 
+    /// Phase 7 Batch 7B: the menu-bar icon reads a stored copy of the status, changed only when what it shows changes. It must still
+    /// follow every real change: System DNS, then Active after Use, then System DNS again after Restore.
+    func testMenuBarIconFollowsTheStatus() {
+        let item = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "title BEGINSWITH 'DNS Resolver: ' OR label BEGINSWITH 'DNS Resolver: '")).firstMatch
+        func shows(_ title: String) -> Bool {
+            let want = "DNS Resolver: \(title)"
+            let done = expectation(for: NSPredicate(format: "title == %@ OR label == %@", want, want), evaluatedWith: item)
+            return XCTWaiter().wait(for: [done], timeout: 5) == .completed
+        }
+        XCTAssertTrue(item.waitForExistence(timeout: 5), "the menu-bar item is exposed to accessibility")
+        XCTAssertTrue(shows("System DNS"), "at launch: \(item.title) \(item.label)")
+        app.buttons["applyButton"].click()
+        XCTAssertTrue(app.buttons["restoreButton"].waitForExistence(timeout: 5))
+        XCTAssertTrue(shows("Active"), "after Use: \(item.title) \(item.label)")
+        app.buttons["restoreButton"].click()
+        let confirm = app.sheets.buttons["Restore system DNS"].firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5)); confirm.click()
+        XCTAssertTrue(shows("System DNS"), "after Restore: \(item.title) \(item.label)")
+    }
+
     /// B54-01: the Native "Approval needed" explanation pushed the Overview's buttons below the default window.
     /// Proxy carrying DNS, then Native chosen while macOS (simulated) still needs approval: everything stays inside the window.
     func testApprovalNeededWhileTheProxyBridgesFitsTheWindow() {
@@ -63,6 +109,7 @@ import XCTest
         app.launchEnvironment["DNSRESOLVER_MOCK_ENGINE"] = "native"   // DNS proxy is the default; this check is about Native
         app.launch(); app.activate()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        waitForMainWindow(app)
         // The simulated build has no engine picker; a proxy-only protocol (DoQ) puts the simulated proxy in charge,
         // then DoH on the default Native engine is the switch that waits for approval while the proxy keeps carrying DNS.
         func use(_ transport: String) {
@@ -125,6 +172,294 @@ import XCTest
         XCTAssertFalse(element("provider.google").exists, "unfiltered providers must not appear under Filtering")
         picker.radioButtons["System Default"].click()
         XCTAssertTrue(element("restoreFromModes").waitForExistence(timeout: 5))
+    }
+
+    // MARK: Phase 4 Batch E providers (European and Swiss)
+
+    /// Chooses a provider card by its identifier in the given mode and waits for the resolver panel.
+    private func chooseProvider(_ id: String, mode: String, file: StaticString = #filePath, line: UInt = #line) {
+        element("nav.Providers").click()
+        element("modePicker").radioButtons[mode].click()
+        let card = element(id)
+        XCTAssertTrue(card.waitForExistence(timeout: 5), "\(id) is not listed under \(mode)", file: file, line: line)
+        reveal(card)
+        card.click()
+        XCTAssertTrue(element("protocolPicker").waitForExistence(timeout: 5), "resolver panel did not open for \(id)", file: file, line: line)
+    }
+
+    private func protocols() -> Set<String> {
+        Set(["DoH", "DoT", "DoQ", "DoH3", "DNSCrypt", "ODoH"].filter { element("protocol.\($0)").exists })
+    }
+
+    private func detail(_ key: String, file: StaticString = #filePath, line: UInt = #line) -> String {
+        let e = element("detail.\(key)")
+        if !e.waitForExistence(timeout: 3) { if element("moreDetails").exists { element("moreDetails").click() } }
+        XCTAssertTrue(e.waitForExistence(timeout: 3), "no '\(key)' row in Details", file: file, line: line)
+        reveal(e)
+        let text = [e.label, e.value as? String ?? ""] + e.staticTexts.allElementsBoundByIndex.map(\.label)
+        print("DETAIL>>> \(key) = \(text)")
+        return text.joined(separator: " | ")
+    }
+
+    /// Cards: the Copenhagen and anycast choices are separate, Copenhagen first, each saying where it answers from; filtering and
+    /// unfiltered DNS4EU options sit in their own modes; LibreDNS and the deferred providers are not listed.
+    func testBatchEProviderCardsSayWhereTheyAnswerFrom() {
+        element("nav.Providers").click()
+        element("modePicker").radioButtons["Encrypted"].click()
+        let unicast = element("provider.uncensoreddns.unicast"), anycast = element("provider.uncensoreddns.anycast")
+        XCTAssertTrue(unicast.waitForExistence(timeout: 5)); XCTAssertTrue(anycast.exists)
+        XCTAssertTrue(unicast.label.contains("Resolver location: Copenhagen, Denmark"), unicast.label)
+        XCTAssertTrue(anycast.label.contains("Anycast"), anycast.label)
+        XCTAssertFalse(anycast.label.contains("Resolver location: Copenhagen"), "anycast must not read as the Copenhagen server")
+        XCTAssertTrue(unicast.frame.minY < anycast.frame.minY || (unicast.frame.minY == anycast.frame.minY && unicast.frame.minX < anycast.frame.minX),
+                      "Copenhagen comes first")
+        for id in ["provider.digitale-gesellschaft", "provider.ffmuc", "provider.dnssb", "provider.dns4eu"] {   // one card each here
+            XCTAssertTrue(element(id).exists, "\(id) missing under Encrypted")
+        }
+        XCTAssertTrue(element("provider.dnssb").label.contains("Global"), element("provider.dnssb").label)
+        XCTAssertFalse(element("provider.dns4eu.child").exists, "a filtering DNS4EU option must not appear under Encrypted")
+        for id in ["provider.libredns", "provider.dns4in", "provider.dnscrypt-india"] { XCTAssertFalse(element(id).exists, "\(id) must not be listed") }
+        element("modePicker").radioButtons["Server-side"].click()
+        for v in ["protective", "child", "noads", "child-noads"] {
+            XCTAssertTrue(element("provider.dns4eu.\(v)").waitForExistence(timeout: 5), "DNS4EU \(v) missing under Server-side")
+        }
+        XCTAssertFalse(element("provider.dns4eu").exists, "the unfiltered DNS4EU option must not appear under Server-side")
+    }
+
+    /// The protocol choice offers exactly the transports that passed the live check, and Details explains each one held back.
+    func testBatchEProtocolsAreOnlyTheVerifiedOnes() {
+        let expected: [(String, String, Set<String>)] = [
+            ("provider.digitale-gesellschaft", "Encrypted", ["DoH", "DoT", "DoQ", "DoH3"]),
+            ("provider.uncensoreddns.unicast", "Encrypted", ["DoH", "DoT"]),
+            ("provider.ffmuc", "Encrypted", ["DoH", "DoT", "DoQ", "DoH3"]),
+            ("provider.dns4eu.child", "Server-side", ["DoH", "DoT"]),
+            ("provider.dnssb", "Encrypted", ["DoT"]),
+        ]
+        for (id, mode, protos) in expected {
+            chooseProvider(id, mode: mode)
+            XCTAssertEqual(protocols(), protos, "\(id) offers the wrong protocols")
+        }
+        chooseProvider("provider.uncensoreddns.unicast", mode: "Encrypted")
+        XCTAssertTrue(detail("DoQ not offered").contains("5 s"))
+        XCTAssertTrue(detail("DoH3 not offered").contains("HTTP/3"))
+        chooseProvider("provider.dnssb", mode: "Encrypted")
+        XCTAssertTrue(detail("DoH not offered").contains("503"))
+        XCTAssertTrue(detail("DoH3 not offered").localizedCaseInsensitiveContains("HTTP/3"))
+    }
+
+    /// Details: operator and its country apart from where the resolver answers, retention in the operator's own terms (never
+    /// overstated), usage restrictions, and the check date.
+    func testBatchEDetailsShowPrivacyAndUsage() {
+        chooseProvider("provider.uncensoreddns.unicast", mode: "Encrypted")
+        XCTAssertTrue(detail("Operator").contains("Denmark"))
+        XCTAssertTrue(detail("Resolver location").contains("Copenhagen"))
+        XCTAssertTrue(detail("Query logs").contains("operator’s statement"))
+        XCTAssertTrue(detail("Note").contains("capacity planning"))
+        chooseProvider("provider.dns4eu.child", mode: "Server-side")
+        XCTAssertTrue(detail("Operator").contains("Czech Republic"))
+        XCTAssertTrue(detail("Query logs").contains("6 months"), "DNS4EU must not read as keeping no logs")
+        let usage = detail("Usage")
+        XCTAssertTrue(usage.contains("Europe") && usage.contains("personal") && usage.contains("Court-ordered"), usage)
+        chooseProvider("provider.ffmuc", mode: "Encrypted")
+        XCTAssertTrue(detail("Query logs").contains("14 days"), "FFMUC's limited logging must be disclosed")
+        chooseProvider("provider.dnssb", mode: "Encrypted")
+        XCTAssertTrue(detail("Resolver location").contains("Global"))
+        XCTAssertTrue(detail("Operator").contains("Germany"))
+        XCTAssertTrue(detail("Usage").contains("non-commercial"))
+        XCTAssertTrue(detail("Checked").contains("2026-12-17"))
+    }
+
+    /// Accessibility audit of the provider list in both modes and of the resolver panel with a Batch E provider's Details shown.
+    func testAccessibilityAuditBatchEProviders() throws {
+        element("nav.Providers").click()
+        element("modePicker").radioButtons["Encrypted"].click()
+        XCTAssertTrue(element("provider.uncensoreddns.unicast").waitForExistence(timeout: 5))
+        try audit("Providers: Encrypted, with Batch E")
+        element("modePicker").radioButtons["Server-side"].click()
+        XCTAssertTrue(element("provider.dns4eu.child").waitForExistence(timeout: 5))
+        try audit("Providers: Server-side, with DNS4EU")
+        chooseProvider("provider.dns4eu.child", mode: "Server-side")
+        _ = detail("Usage")
+        try audit("Resolver panel: DNS4EU Child protection details")
+    }
+
+    /// Phase 4 Batch F (coverage matrix): every "What applies now" state the simulated app can reach, and the Overview notice that
+    /// leads to it. In simulation the DNS proxy is not in this build, so a proxy-only part with something to do is "Not available";
+    /// a local exception with filtering off has "No effect"; Native mode names the engine. App window captures only.
+    func testWhatAppliesNowCoversTheSimulatedStates() {
+        func row(_ id: String) -> String {
+            let r = element("capability.\(id)")
+            if !r.exists { element("nav.Settings").click() }   // the gear toggles: a second click would leave Settings
+            XCTAssertTrue(r.waitForExistence(timeout: 5), id)
+            reveal(r)
+            print("CAPABILITY>>> \(id): \(r.label)")
+            return r.label
+        }
+        /// The notice's own texts only: an app-wide text query snapshots the whole Overview and stalled (2026-12-17). SwiftUI on macOS
+        /// puts a text's string in the value, so both are checked.
+        func noticeSays(_ s: String) -> Bool {
+            element("capabilityNotice").descendants(matching: .staticText)
+                .matching(NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", s, s)).firstMatch.exists
+        }
+        func filtering(_ on: Bool) {
+            element("nav.Filtering").click()
+            let t = element("filterToggle")
+            if !t.waitForExistence(timeout: 2), element("listsBack").exists { element("listsBack").click() }   // Lists & rules still open
+            XCTAssertTrue(t.waitForExistence(timeout: 5))
+            if ((t.value as? Int) == 1) != on { t.click() }
+            let want = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %d", on ? 1 : 0), object: t)
+            XCTAssertEqual(XCTWaiter.wait(for: [want], timeout: 5), .completed, "filtering \(on ? "on" : "off")")
+        }
+        filtering(false)
+        XCTAssertTrue(row("exceptions.local").contains("Not used"), "nothing configured yet")
+        // A local exception can be added without the DNS proxy (it applies once the proxy is on).
+        element("nav.Filtering").click()
+        XCTAssertTrue(element("openLists").waitForExistence(timeout: 5))
+        element("openLists").click()
+        openTab("Test")
+        let domain = app.textFields["exceptionDomain"].firstMatch
+        XCTAssertTrue(domain.waitForExistence(timeout: 5))
+        reveal(domain); domain.click(); domain.typeText("seven.example")
+        reveal(element("addException")); element("addException").click()
+        app.menuItems["5 minutes"].firstMatch.click()
+        XCTAssertTrue(element("exception.seven.example").waitForExistence(timeout: 5))
+
+        var local = row("exceptions.local")
+        XCTAssertTrue(local.contains("No effect") && local.contains("Filtering is off"), local)
+        element("nav.Overview").click()
+        XCTAssertTrue(element("statusTitle").waitForExistence(timeout: 5))
+        XCTAssertFalse(element("capabilityNotice").exists, "no effect is not a warning")
+
+        filtering(true)
+        local = row("exceptions.local")
+        XCTAssertTrue(local.contains("Not available") && local.contains("not available in this build"), local)
+        XCTAssertFalse(local.contains("Applied"))
+        XCTAssertTrue(row("routes").contains("Not used"))
+        let a = XCTAttachment(screenshot: app.windows.firstMatch.screenshot()); a.name = "what-applies-now-simulated"; a.lifetime = .keepAlways; add(a)
+        element("nav.Overview").click()
+        let notice = element("capabilityNotice")
+        XCTAssertTrue(notice.waitForExistence(timeout: 5))
+        XCTAssertTrue(noticeSays("Not available in this build: filtering, exceptions past your filters"))
+        element("capabilityDetails").click()
+        XCTAssertTrue(element("capability.exceptions.local").waitForExistence(timeout: 5), "Details opens What applies now")
+
+        // Native: the same exception, named as needing the DNS proxy; the notice names the engine.
+        app.terminate()
+        app.launchEnvironment["DNSRESOLVER_RESET_SIMULATED"] = "0"
+        app.launchEnvironment["DNSRESOLVER_MOCK_ENGINE"] = "native"
+        app.launch(); app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        waitForMainWindow(app)
+        local = row("exceptions.local")
+        XCTAssertTrue(local.contains("Not available") && local.contains("Needs the DNS proxy"), local)
+        element("nav.Overview").click()
+        XCTAssertTrue(element("capabilityNotice").waitForExistence(timeout: 5))
+        XCTAssertTrue(noticeSays("Not applied with the Native engine"))
+        let b = XCTAttachment(screenshot: app.windows.firstMatch.screenshot()); b.name = "overview-notice-native"; b.lifetime = .keepAlways; add(b)
+    }
+
+    /// Phase 4 Batch F (coverage matrix): Help states what an earlier version leaves out, readable in full, and keyboard use keeps focus
+    /// in the window. Full keyboard navigation is a system setting (off on this Mac) and is not changed here.
+    func testHelpRollbackTextAndKeyboardFocus() {
+        XCTAssertTrue(element("statusTitle").waitForExistence(timeout: 5))
+        app.menuBars.menuBarItems["Help"].click()
+        app.menuBars.menuBarItems["Help"].menuItems["DNS Resolver Help"].click()
+        XCTAssertTrue(element("help.current").waitForExistence(timeout: 5))
+        let tri = element("help.restore").disclosureTriangles.firstMatch
+        XCTAssertTrue(tri.waitForExistence(timeout: 5))
+        reveal(tri); tri.click()
+        func text(_ phrase: String) -> XCUIElement {
+            app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", phrase, phrase)).firstMatch
+        }
+        let lead = text("Installing an earlier version")
+        XCTAssertTrue(lead.waitForExistence(timeout: 5))
+        for phrase in ["apply again when you update", "Routes:", "Rebinding protection", "Exceptions:", "up to 32"] {
+            let t = text(phrase)
+            XCTAssertTrue(t.exists, "rollback text: \(phrase)")
+            reveal(t)
+            let w = app.windows.firstMatch.frame
+            XCTAssertTrue(t.frame.minX >= w.minX - 1 && t.frame.maxX <= w.maxX + 1, "\(phrase) runs past the window: \(t.frame) in \(w)")
+        }
+        let shot = XCTAttachment(screenshot: app.windows.firstMatch.screenshot()); shot.name = "help-rollback"; shot.lifetime = .keepAlways; add(shot)
+        // Keyboard: Tab and Shift-Tab move within the window; the window stays key and Help stays open.
+        for _ in 0..<6 { app.typeKey(.tab, modifierFlags: []) }
+        for _ in 0..<3 { app.typeKey(.tab, modifierFlags: .shift) }
+        XCTAssertTrue(app.windows.firstMatch.exists && element("help.current").exists)
+        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasKeyboardFocus == true")).firstMatch
+        print("HELP-FOCUS>>> exists=\(focused.exists) id='\(focused.identifier)' label='\(focused.label)'")
+        element("nav.Help").click()
+        XCTAssertTrue(element("statusTitle").waitForExistence(timeout: 5), "Help closes back to where the user was")
+    }
+
+    /// Phase 4 Batch F: what Overview and Settings › What applies now cost in the app with the largest configuration (256 routes,
+    /// 64 exceptions, 8 resolvers) against none. Run on an optimized build that keeps the simulation (the Release configuration has
+    /// no simulation and would use the owner's real preferences). Gated: DNS_UI_PERF=1; DNS_UI_SEED=<file> holds the routing as launch
+    /// arguments (the argument domain: read, never written); DNS_UI_ROUNDS (default 20) round trips Overview → Settings, each waiting
+    /// for its screen. The cost itself comes from an Instruments trace of the app (see below).
+    func testWhatAppliesNowUICostAtTheLargestConfiguration() throws {
+        let env = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(env["DNS_UI_PERF"] == "1", "measurement run only")
+        app.terminate()
+        if let path = env["DNS_UI_SEED"] {
+            app.launchArguments += try String(contentsOfFile: path, encoding: .utf8).split(separator: "\n").map(String.init)
+        }
+        app.launch(); app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        waitForMainWindow(app)
+        element("nav.Settings").click()
+        let routes = element("capability.routes")
+        XCTAssertTrue(routes.waitForExistence(timeout: 10))
+        print("PERF>>> seeded=\(env["DNS_UI_SEED"] != nil) routes row: \(routes.label.prefix(240))")
+        if env["DNS_UI_SEED"] != nil { XCTAssertTrue(routes.label.contains("256 routes"), routes.label) }
+        // The cost is read from the app, not from XCTest: XCTest's waits poll about once a second, so its clock metric measured the
+        // polling, and its CPU and memory metrics stalled the run at the end (2026-12-17). An Instruments trace (SwiftUI template)
+        // attaches to the app while this loop runs; DNS_UI_GO names a file whose appearance starts the loop once the trace is on.
+        if let go = env["DNS_UI_GO"] {
+            let start = Date()
+            while !FileManager.default.fileExists(atPath: go), Date().timeIntervalSince(start) < 120 { RunLoop.current.run(until: Date() + 0.25) }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: go), "the trace did not start")
+        }
+        let rounds = Int(env["DNS_UI_ROUNDS"] ?? "") ?? 20
+        for _ in 0..<rounds {
+            element("nav.Overview").click()
+            XCTAssertTrue(element("statusTitle").waitForExistence(timeout: 5))
+            element("nav.Settings").click()
+            XCTAssertTrue(element("capability.routes").waitForExistence(timeout: 5))
+        }
+        print("PERF>>> rounds=\(rounds) done")
+    }
+
+    /// Phase 7 closure: navigation cycles over every screen in the simulated app, for memory and responsiveness under UI load.
+    /// Gated: DNS_UI_CYCLES=<n>. Memory is sampled from outside (by path of the test build), so this only drives and times; each
+    /// cycle prints one CYCLE>>> line with its wall time. A screen that does not appear within 5 s fails the run.
+    func testNavigationCycles() throws {
+        let env = ProcessInfo.processInfo.environment
+        let cycles = Int(env["DNS_UI_CYCLES"] ?? "") ?? 0
+        try XCTSkipUnless(cycles > 0, "measurement run only (DNS_UI_CYCLES)")
+        func visit(_ nav: String, until id: String) {
+            element(nav).click()
+            XCTAssertTrue(element(id).waitForExistence(timeout: 5), "\(nav) did not show \(id)")
+        }
+        print("CYCLE>>> start \(Date().timeIntervalSince1970)")
+        for i in 1...cycles {
+            let t0 = Date()
+            visit("nav.Overview", until: "statusTitle")
+            element("nav.Providers").click()
+            XCTAssertTrue(app.radioButtons["Encrypted"].firstMatch.waitForExistence(timeout: 5), "Providers did not show its modes")
+            visit("nav.Profiles", until: "newProfile")
+            visit("nav.Filtering", until: "filterToggle")
+            element("openLists").click()
+            XCTAssertTrue(element("listsTabs").waitForExistence(timeout: 5))
+            element("listsBack").click()
+            visit("nav.Diagnostics", until: "runCheck")
+            visit("nav.Help", until: "help.current")
+            element("nav.Help").click()                 // ? toggles back to the previous screen
+            visit("nav.Settings", until: "capability.routes")
+            element("nav.Settings").click()             // the gear toggles too
+            print("CYCLE>>> \(i) \(String(format: "%.2f", Date().timeIntervalSince(t0))) \(Date().timeIntervalSince1970)")
+        }
+        element("nav.Overview").click()
+        print("CYCLE>>> done \(Date().timeIntervalSince1970)")
     }
 
     func testProfileDialogsSaveAndConfirmDelete() {
@@ -376,6 +711,55 @@ import XCTest
         XCTAssertEqual(XCTWaiter.wait(for: [allowed], timeout: 5), .completed, spoken(element("testResult")))
         XCTAssertTrue(spoken(element("testResult")).contains("temporary"), spoken(element("testResult")))
         let a = XCTAttachment(screenshot: app.windows.firstMatch.screenshot()); a.name = "rule-tester"; a.lifetime = .keepAlways; add(a)
+    }
+
+    /// Phase 4, Batch B (owner review): the exception kinds, the 5-minute preset, the custom length, a row that shows as soon as it is
+    /// added, and removal. Simulated store: the DNS proxy is off, so an exception that uses another resolver is refused with the reason.
+    func testExceptionKindsDurationsAndRemoval() {
+        element("nav.Filtering").click()
+        element("openLists").click()
+        openTab("Test")
+        let domain = app.textFields["exceptionDomain"].firstMatch
+        XCTAssertTrue(domain.waitForExistence(timeout: 5))
+        reveal(domain); domain.click(); domain.typeText("five.example")
+
+        let kind = app.popUpButtons["exceptionKind"].firstMatch
+        reveal(kind)
+        XCTAssertFalse(element("exceptionTarget").exists, "a local exception has no resolver to choose")
+        for title in ["Use another resolver", "Both"] {
+            kind.click(); kind.menuItems[title].firstMatch.click()
+            XCTAssertTrue(element("exceptionTarget").waitForExistence(timeout: 3), "\(title): the resolver can be chosen")
+        }
+        let target = app.popUpButtons["exceptionTarget"].firstMatch
+        target.click()
+        XCTAssertGreaterThan(target.menuItems.count, 1, "catalogue resolvers are offered")
+        target.menuItems.element(boundBy: 1).click()
+        reveal(element("addException")); element("addException").click()
+        XCTAssertTrue(app.menuItems["5 minutes"].firstMatch.waitForExistence(timeout: 3), "the 5-minute preset is back")
+        app.menuItems["5 minutes"].firstMatch.click()
+        let message = element("exceptionMessage")
+        XCTAssertTrue(message.waitForExistence(timeout: 5))
+        XCTAssertTrue(spoken(message).contains("DNS proxy engine"), spoken(message))
+        XCTAssertFalse(element("exception.five.example").exists, "nothing was added")
+
+        kind.click(); kind.menuItems["Allow past my filters"].firstMatch.click()
+        XCTAssertFalse(element("exceptionTarget").exists)
+        element("addException").click(); app.menuItems["Custom…"].firstMatch.click()
+        let unit = app.popUpButtons["exceptionCustomUnit"].firstMatch
+        XCTAssertTrue(unit.waitForExistence(timeout: 3) && element("exceptionCustomAmount").exists)
+        unit.click(); unit.menuItems["days"].firstMatch.click()
+        XCTAssertTrue(element("addExceptionCustom").label.contains("2 days"), element("addExceptionCustom").label)
+        element("cancelExceptionCustom").click()
+
+        element("addException").click(); app.menuItems["5 minutes"].firstMatch.click()
+        let row = element("exception.five.example")
+        XCTAssertTrue(row.waitForExistence(timeout: 5), "the new exception is listed at once")
+        XCTAssertTrue(spoken(row).contains("allowed past your filters") && spoken(row).contains("until"), spoken(row))
+        let a = XCTAttachment(screenshot: app.windows.firstMatch.screenshot()); a.name = "exceptions"; a.lifetime = .keepAlways; add(a)
+
+        reveal(element("removeException.five.example")); element("removeException.five.example").click()
+        let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: row)
+        XCTAssertEqual(XCTWaiter.wait(for: [gone], timeout: 5), .completed, "removed")
     }
 
     /// Phase 2, batch E: a rule group applies while it is on, stops when switched off, follows a schedule, and is switched off when
@@ -704,6 +1088,39 @@ import XCTest
         XCTAssertEqual(statusText(), "Active")
     }
 
+    /// P4-A02, P4-A01: Settings › Domain routing offers every kind of route (each match, private network or internet domain, a resolver or
+    /// the main resolver) and a new private route keeps rebinding protection unless the person turns it off. The simulated app has no
+    /// DNS proxy, so a route is refused with the reason and nothing is listed.
+    func testDomainRoutingOffersEveryRouteKind() {
+        element("nav.Settings").click()
+        let domain = element("privateDomains.domain")
+        XCTAssertTrue(domain.waitForExistence(timeout: 5))
+        // The card is low on the Settings page: bring its form into view before clicking (wheel scrolls, as a person would).
+        for _ in 0..<12 where !element("privateDomains.add").isHittable { app.scrollViews.firstMatch.scroll(byDeltaX: 0, deltaY: -300) }
+        XCTAssertTrue(element("privateDomains.add").isHittable, "the form is in view")
+        XCTAssertTrue(element("routes.none").exists, "no routes listed")
+        let allows = element("routes.allowsPrivate")
+        XCTAssertTrue(allows.exists, "a private network offers the choice")
+        XCTAssertEqual(allows.value as? Int, 0, "off unless chosen")
+        element("routes.match").click()
+        for title in ["Domain and subdomains", "Exact name only", "Subdomains only"] { XCTAssertTrue(app.menuItems[title].waitForExistence(timeout: 5), title) }
+        app.menuItems["Exact name only"].firstMatch.click()
+        element("routes.network").click()
+        XCTAssertTrue(app.menuItems["Internet domain"].waitForExistence(timeout: 5))
+        app.menuItems["Internet domain"].firstMatch.click()
+        XCTAssertTrue(allows.waitForNonExistence(timeout: 5), "an internet domain never accepts private addresses")
+        element("privateDomains.profile").click()
+        XCTAssertTrue(app.menuItems["Main resolver (no route)"].waitForExistence(timeout: 5), "carve-out offered")
+        app.menuItems["Main resolver (no route)"].firstMatch.click()
+        domain.click(); domain.typeText("media.example")
+        element("privateDomains.add").click()
+        let refusal = app.staticTexts["Routes need the DNS proxy engine to be on. Nothing was changed."]
+        XCTAssertTrue(refusal.waitForExistence(timeout: 5), "refused with the reason")
+        XCTAssertTrue(element("routes.none").exists, "and nothing was added")
+        let shot = XCTAttachment(screenshot: app.windows.firstMatch.screenshot())      // the app window only
+        shot.name = "settings-domain-routing"; shot.lifetime = .keepAlways; add(shot)
+    }
+
     func testProtocolsCardInSettings() {
         element("nav.Settings").click()
         XCTAssertTrue(element("fallbackToggle").waitForExistence(timeout: 5))
@@ -817,11 +1234,64 @@ import XCTest
         XCTAssertTrue(app.windows.firstMatch.exists)
     }
 
-    func testWindowIsResizableWithDefaultMinimumSize() {
+    /// Opens at 960 × 680 (the display here has room for it); the minimum stays 760 × 540.
+    func testWindowOpensAtItsDefaultSizeAboveTheMinimum() {
         let w = app.windows.firstMatch
         XCTAssertTrue(w.waitForExistence(timeout: 5))
-        XCTAssertEqual(w.frame.width, 760, accuracy: 1)
-        XCTAssertEqual(w.frame.height, 540, accuracy: 40)   // frame includes the hidden title bar
+        XCTAssertEqual(w.frame.width, 960, accuracy: 1)
+        XCTAssertEqual(w.frame.height, 680, accuracy: 40)   // frame includes the hidden title bar
+    }
+
+    /// The size the owner leaves the window at is the size it opens at next time (kept in the simulated store here). Resized with
+    /// Window › Zoom: XCUITest's synthesized drags do not reach the window's resize area (the window resizes; checked through
+    /// accessibility). Quit with ⌘Q, as the owner would, so the app saves on the way out.
+    func testWindowKeepsTheSizeTheOwnerChoseAcrossRelaunch() {
+        let w = app.windows.firstMatch
+        XCTAssertTrue(w.waitForExistence(timeout: 5))
+        let before = w.frame.size
+        app.menuBars.menuBarItems["Window"].click()
+        let zoom = app.menuBars.menuItems["Zoom"]
+        XCTAssertTrue(zoom.waitForExistence(timeout: 5))
+        zoom.click()
+        let deadline = Date().addingTimeInterval(5)
+        while w.frame.size == before, Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.1)) }
+        let chosen = w.frame.size
+        XCTAssertNotEqual(chosen, before, "Zoom resized the window")
+        app.typeKey("q", modifierFlags: .command)
+        XCTAssertTrue(app.wait(for: .notRunning, timeout: 10))
+        app.launchEnvironment["DNSRESOLVER_RESET_SIMULATED"] = "0"     // keep what the first launch saved
+        app.launch(); app.activate()
+        let again = app.windows.firstMatch
+        XCTAssertTrue(again.waitForExistence(timeout: 5))
+        XCTAssertEqual(again.frame.width, chosen.width, accuracy: 1)
+        XCTAssertEqual(again.frame.height, chosen.height, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(again.frame.width, 760)
+    }
+
+    /// Phase 4 Batch D: Settings › What applies now lists each part of the configuration; in Native mode nothing that needs the DNS
+    /// proxy is ever shown in force, and nothing is claimed about where macOS sends a VPN's own domains.
+    func testWhatAppliesNowIsHonestInNativeMode() {
+        app.terminate()
+        app.launchEnvironment["DNSRESOLVER_MOCK_ENGINE"] = "native"
+        app.launch(); app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        waitForMainWindow(app)
+        element("nav.Settings").click()
+        for id in ["filtering", "exceptions.local", "routes", "exceptions.upstream", "private"] {
+            let row = element("capability.\(id)")
+            XCTAssertTrue(row.waitForExistence(timeout: 5), id)
+            XCTAssertFalse(row.label.contains("Applied"), "\(id): \(row.label)")
+        }
+        // D-A05: Native mode makes no claim about where a VPN's own domains go; it says what it depends on.
+        let privateRow = element("capability.private").label
+        XCTAssertTrue(privateRow.contains("Not available") && privateRow.contains("depending on"), privateRow)
+        XCTAssertTrue(element("capability.routes").label.contains("Not used"), element("capability.routes").label)
+        let shot = XCTAttachment(screenshot: app.windows.firstMatch.screenshot())      // the app window only
+        shot.name = "settings-what-applies-now-native"; shot.lifetime = .keepAlways; add(shot)
+        // Nothing proxy-only is configured, so the Overview has nothing to warn about.
+        element("nav.Overview").click()
+        XCTAssertTrue(element("statusTitle").waitForExistence(timeout: 5))
+        XCTAssertFalse(element("capabilityNotice").exists, "no notice when nothing configured is held back")
     }
 
     /// Screenshots of every screen in the simulated app (app window only). DNS_SHOTS=1 and DNS_SHOTS_TAG=<size tag>.
@@ -871,6 +1341,7 @@ import XCTest
         app.launchArguments += ["-ApplePersistenceIgnoreState", "YES"]
         app.launch(); app.activate()
         _ = app.wait(for: .runningForeground, timeout: 10)
+        waitForMainWindow(app)
         sleep(6)    // lets the first status report arrive
         dump(app, "read")
     }
@@ -883,6 +1354,7 @@ import XCTest
         app.launchArguments += ["-ApplePersistenceIgnoreState", "YES"]
         app.launch(); app.activate()
         _ = app.wait(for: .runningForeground, timeout: 10)
+        waitForMainWindow(app)
         for (i, item) in seq.split(separator: ",").enumerated() {
             let parts = item.split(separator: ":").map(String.init)
             let (prov, proto, mode) = (parts[0], parts[1], parts.count > 2 ? parts[2] : "Encrypted")
@@ -927,6 +1399,7 @@ import XCTest
         app.launchArguments += ["-ApplePersistenceIgnoreState", "YES"]
         app.launch(); app.activate()
         _ = app.wait(for: .runningForeground, timeout: 10)
+        waitForMainWindow(app)
         el(app, "nav.Profiles").click(); sleep(1)
         let uses = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'use.'"))
         print("LIVE-PROFILES>>> use-buttons:", uses.count, "labels:", uses.allElementsBoundByIndex.map { $0.label }.joined(separator: " ; "))
@@ -952,6 +1425,7 @@ import XCTest
         app.launchArguments += ["-ApplePersistenceIgnoreState", "YES"]
         app.launch(); app.activate()
         _ = app.wait(for: .runningForeground, timeout: 10)
+        waitForMainWindow(app)
         el(app, "nav.Profiles").click()
         // Remove leftovers of an earlier interrupted run of this same test profile.
         while app.buttons["Delete \(f[0])"].waitForExistence(timeout: 1) { app.buttons["Delete \(f[0])"].click(); let c = el(app, "confirmDelete"); if c.waitForExistence(timeout: 5) { c.click() }; sleep(1) }
@@ -992,6 +1466,7 @@ import XCTest
         app.launch()
         app.activate()
         _ = app.wait(for: .runningForeground, timeout: 10)
+        waitForMainWindow(app)
         if let prov = ProcessInfo.processInfo.environment["DNS_LIVE_PROVIDER"] {
             el(app, "nav.Providers").click()
             if let m = ProcessInfo.processInfo.environment["DNS_LIVE_MODE"] { el(app, "modePicker").radioButtons[m].click() }
@@ -1029,6 +1504,7 @@ import XCTest
         app.launchArguments += ["-ApplePersistenceIgnoreState", "YES"]
         app.launch(); app.activate()
         _ = app.wait(for: .runningForeground, timeout: 10)
+        waitForMainWindow(app)
         el(app, "nav.Filtering").click()
         let toggle = el(app, "filterToggle")
         XCTAssertTrue(toggle.waitForExistence(timeout: 10))
@@ -1044,6 +1520,7 @@ import XCTest
         app.launchArguments += ["-ApplePersistenceIgnoreState", "YES"]
         app.launch(); app.activate()
         _ = app.wait(for: .runningForeground, timeout: 10)
+        waitForMainWindow(app)
         el(app, "nav.Filtering").click()
         let b = el(app, "updateNow")
         XCTAssertTrue(b.waitForExistence(timeout: 10))
@@ -1058,6 +1535,7 @@ import XCTest
         app.launchArguments += ["-ApplePersistenceIgnoreState", "YES"]
         app.launch(); app.activate()
         _ = app.wait(for: .runningForeground, timeout: 10)
+        waitForMainWindow(app)
         el(app, "nav.Filtering").click()
         _ = el(app, "stat.total").waitForExistence(timeout: 10)
         sleep(2)
@@ -1073,6 +1551,7 @@ import XCTest
         app.launchArguments += ["-ApplePersistenceIgnoreState", "YES"]
         app.launch(); app.activate()
         _ = app.wait(for: .runningForeground, timeout: 10)
+        waitForMainWindow(app)
         el(app, "nav.Filtering").click()
         let toggle = el(app, "filterToggle")
         XCTAssertTrue(toggle.waitForExistence(timeout: 10))
@@ -1088,6 +1567,7 @@ import XCTest
         app.launchArguments += ["-ApplePersistenceIgnoreState", "YES"]
         app.launch(); app.activate()
         _ = app.wait(for: .runningForeground, timeout: 10)
+        waitForMainWindow(app)
         el(app, "nav.Settings").click()
         let native = el(app, "enginePicker").radioButtons["Native"]
         XCTAssertTrue(native.waitForExistence(timeout: 10)); native.click()
@@ -1107,6 +1587,7 @@ import XCTest
         app.launchArguments += ["-ApplePersistenceIgnoreState", "YES"]
         app.launch(); app.activate()
         _ = app.wait(for: .runningForeground, timeout: 10)
+        waitForMainWindow(app)
         el(app, "nav.Settings").click()
         let choice = el(app, "enginePicker").radioButtons[engine]
         XCTAssertTrue(choice.waitForExistence(timeout: 10)); choice.click()
@@ -1125,6 +1606,7 @@ import XCTest
         app.launchArguments += ["-ApplePersistenceIgnoreState", "YES"]
         app.launch(); app.activate()
         _ = app.wait(for: .runningForeground, timeout: 10)
+        waitForMainWindow(app)
         func shot(_ n: String) {
             sleep(1)
             let out = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("tour-\(n).png")
@@ -1144,6 +1626,7 @@ import XCTest
         app.launchArguments += ["-ApplePersistenceIgnoreState", "YES"]
         app.launch(); app.activate()
         _ = app.wait(for: .runningForeground, timeout: 10)
+        waitForMainWindow(app)
         el(app, "nav.Profiles").click()
         let use = app.buttons["Use"].firstMatch.exists ? app.buttons["Use"].firstMatch : app.buttons["Selected"].firstMatch
         XCTAssertTrue(use.waitForExistence(timeout: 10)); use.click()
@@ -1163,6 +1646,7 @@ import XCTest
         app.launchArguments += ["-ApplePersistenceIgnoreState", "YES"]
         app.launch(); app.activate()
         _ = app.wait(for: .runningForeground, timeout: 10)
+        waitForMainWindow(app)
         sleep(4)        // the first status report tells the app the proxy is active, so the tester asks the extension
         el(app, "nav.Filtering").click()
         let open = el(app, "openLists")
@@ -1196,6 +1680,7 @@ import XCTest
         app.launch()
         app.activate()
         _ = app.wait(for: .runningForeground, timeout: 10)
+        waitForMainWindow(app)
         el(app, "nav.Overview").click()
         let restore = el(app, "restoreButton")
         if restore.waitForExistence(timeout: 10) {
@@ -1218,7 +1703,7 @@ import XCTest
     private func el(_ app: XCUIApplication, _ id: String) -> XCUIElement { app.descendants(matching: .any)[id].firstMatch }
 
     private func launch(size: String) -> XCUIApplication {
-        let app = XCUIApplication()
+        let app = testBuildApp()
         app.launchEnvironment["DNSRESOLVER_MOCK"] = "1"
         app.launchEnvironment["DNSRESOLVER_RESET_SIMULATED"] = "1"
         app.launchEnvironment["DNSRESOLVER_WINDOW"] = size
@@ -1226,6 +1711,7 @@ import XCTest
         app.launchArguments += ["-ApplePersistenceIgnoreState", "YES"]
         app.launch(); app.activate()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        waitForMainWindow(app)
         return app
     }
 
@@ -1312,4 +1798,1110 @@ import XCTest
         tree.name = "reveal-failed-tree"; tree.lifetime = .keepAlways; test.add(tree)
     }
     XCTAssertTrue(inView(), "not reachable by scrolling: \(e)", file: file, line: line)
+}
+
+/// Phase 6 Batch B: the Diagnostics Traffic card in every state, from simulation fixtures (`DNSRESOLVER_MOCK_TRAFFIC`): no extension,
+/// no DNS, no real settings.
+@MainActor final class TrafficCardTests: XCTestCase {
+    private var app: XCUIApplication!
+    override func tearDown() { app?.terminate() }
+    private func el(_ id: String) -> XCUIElement { app.descendants(matching: .any)[id].firstMatch }
+    /// What VoiceOver reads for the element: its label, or for a plain text (whose string macOS exposes as the value) the value.
+    private func label(_ id: String, timeout: TimeInterval = 8) -> String {
+        let e = el(id)
+        XCTAssertTrue(e.waitForExistence(timeout: timeout), "\(id) missing")
+        return e.label.isEmpty ? (e.value as? String ?? "") : e.label
+    }
+
+    private func launch(traffic: String?, engine: String? = nil, size: String? = nil) {
+        app?.terminate()
+        app = testBuildApp()
+        app.launchEnvironment["DNSRESOLVER_MOCK"] = "1"
+        app.launchEnvironment["DNSRESOLVER_RESET_SIMULATED"] = "1"
+        app.launchEnvironment["DNSRESOLVER_WINDOW_SCREEN"] = "primary"
+        if let traffic { app.launchEnvironment["DNSRESOLVER_MOCK_TRAFFIC"] = traffic }
+        if let engine { app.launchEnvironment["DNSRESOLVER_MOCK_ENGINE"] = engine }
+        if let size { app.launchEnvironment["DNSRESOLVER_WINDOW"] = size }
+        app.launchArguments += ["-ApplePersistenceIgnoreState", "YES"]
+        app.launch(); app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        waitForMainWindow(app)
+    }
+    private func useSelection() {
+        let apply = app.buttons["applyButton"]
+        XCTAssertTrue(apply.waitForExistence(timeout: 5)); apply.click()
+        XCTAssertTrue(app.buttons["restoreButton"].waitForExistence(timeout: 5))
+    }
+    private func openDiagnostics() {
+        el("nav.Diagnostics").click()
+        XCTAssertTrue(el("trafficCard").waitForExistence(timeout: 5))
+    }
+    /// The app window alone, kept in the result bundle.
+    private func shot(_ name: String) {
+        usleep(500_000)
+        let a = XCTAttachment(data: app.windows.firstMatch.screenshot().pngRepresentation, uniformTypeIdentifier: "public.png")
+        a.name = name; a.lifetime = .keepAlways; add(a)
+    }
+    private func assertInsideWindow(_ ids: [String]) {
+        let w = app.windows.firstMatch.frame
+        for id in ids {
+            let f = el(id).frame
+            XCTAssertTrue(f.minX >= w.minX - 0.5 && f.maxX <= w.maxX + 0.5 && f.width > 20, "\(id) clipped: \(f) vs window \(w)")
+        }
+    }
+
+    func testOffAndNativeSayWhyThereAreNoNumbers() {
+        launch(traffic: "ready")
+        openDiagnostics()
+        XCTAssertTrue(label("traffic.message").contains("not running"))
+        XCTAssertFalse(el("traffic.total").exists)
+
+        launch(traffic: "ready", engine: "native")
+        useSelection()
+        openDiagnostics()
+        XCTAssertTrue(label("traffic.message").contains("Native engine"), "Native mode never shows the proxy's numbers")
+        XCTAssertFalse(el("traffic.total").exists)
+    }
+
+    func testReadyCardAtTheMinimumWindowSize() throws {
+        launch(traffic: "ready", size: "760x540")
+        useSelection()
+        openDiagnostics()
+        XCTAssertEqual(label("traffic.total"), "12,480 lookups")
+        XCTAssertTrue(label("traffic.latency").contains("estimated"), label("traffic.latency"))
+        XCTAssertEqual(label("traffic.failed"), "18 failed")
+        XCTAssertTrue(label("traffic.period").hasPrefix("Counting Since "))
+        assertInsideWindow(["traffic.total", "traffic.hitRate", "traffic.latency", "traffic.failed", "traffic.breakdown"])
+
+        shot("traffic-760x540-collapsed")
+        // Details are one click away and collapsed by default.
+        XCTAssertFalse(el("answers.prohibited").exists)
+        let details = el("traffic.details")
+        XCTAssertEqual(details.value as? String, "Collapsed")
+        details.click()
+        XCTAssertEqual(details.value as? String, "Expanded")
+        XCTAssertTrue(label("answers.prohibited").hasPrefix("Resolver refused this client: 2"))
+        XCTAssertTrue(label("answers.suspected").contains("not a confirmed block"))
+        XCTAssertTrue(label("ede.18").hasPrefix("Prohibited (18): 2. Access refused"))
+        XCTAssertEqual(label("rcode.3"), "NXDOMAIN (3): 514")
+        XCTAssertTrue(label("failures.timeouts").hasPrefix("Timed out: 9"))
+        XCTAssertTrue(label("cache.entries").hasPrefix("Entries: 3,870 of 4,096"))
+
+        el("traffic.sessions").click()
+        shot("traffic-760x540-expanded")
+        XCTAssertTrue(label("era.1").contains("Previous resolver"))
+        XCTAssertTrue(label("era.2").contains("in use"))
+        try audit("Diagnostics with traffic details")
+        // With both expanded the Details control sits below the window's height: scroll to it as a user would.
+        let toggle = el("traffic.details")
+        for d in [-120.0, 120.0] { for _ in 0..<12 where !toggle.isHittable { app.scrollViews.firstMatch.scroll(byDeltaX: 0, deltaY: d) } }
+        XCTAssertTrue(toggle.isHittable, "Details can be reached by scrolling")
+        toggle.click()
+        XCTAssertFalse(el("answers.prohibited").waitForExistence(timeout: 1))
+    }
+
+    func testZeroFewLargeOlderAndUnreachable() {
+        launch(traffic: "empty"); useSelection(); openDiagnostics()
+        XCTAssertEqual(label("traffic.total"), "0 lookups")
+        XCTAssertEqual(label("traffic.hitRate"), "Cache hit rate: no cacheable lookups yet")
+        XCTAssertEqual(label("traffic.latency"), "Resolver median: no exchanges yet")
+
+        launch(traffic: "few"); useSelection(); openDiagnostics()
+        XCTAssertEqual(label("traffic.latency"), "Resolver median: Needs 10 exchanges (4 so far)")
+
+        launch(traffic: "large", size: "760x540"); useSelection(); openDiagnostics()
+        XCTAssertEqual(label("traffic.total"), "123,259,259,262,335,040 lookups", "the spoken figure is exact")
+        assertInsideWindow(["traffic.total", "traffic.hitRate", "traffic.latency", "traffic.failed"])
+
+        launch(traffic: "unsupported"); useSelection(); openDiagnostics()
+        XCTAssertTrue(label("traffic.message").contains("older build"))
+
+        launch(traffic: "unreachable"); useSelection(); openDiagnostics()
+        XCTAssertTrue(label("traffic.message").contains("not answering"))
+        XCTAssertFalse(el("traffic.total").exists, "no stale numbers while the control channel is down")
+    }
+
+    /// Measurement only (DNS_TRAFFIC_MEASURE=1): holds each condition 20 s and prints when it starts, for an external `top` sample
+    /// of the app's CPU time, memory and idle wakeups.
+    func testMeasureDiagnosticsClosedOpenAndHidden() throws {
+        guard ProcessInfo.processInfo.environment["DNS_TRAFFIC_MEASURE"] == "1" else { throw XCTSkip("DNS_TRAFFIC_MEASURE not set") }
+        launch(traffic: "ready")
+        useSelection()
+        // Nothing touches the app while a condition is held, so the sample measures the app alone.
+        func hold(_ name: String) {
+            print("TRAFFIC-MEASURE>>> \(name) \(Date().timeIntervalSince1970)")
+            Thread.sleep(forTimeInterval: 20)
+        }
+        el("nav.Providers").click(); hold("closed-providers")
+        el("nav.Overview").click(); hold("closed-overview")
+        openDiagnostics(); hold("open-collapsed")
+        el("traffic.details").click(); el("traffic.sessions").click(); hold("open-expanded")
+        el("nav.Providers").click(); hold("closed-after-details")
+        openDiagnostics(); el("traffic.details").click()
+        app.typeKey("m", modifierFlags: .command); hold("open-minimised")
+        print("TRAFFIC-MEASURE>>> end \(Date().timeIntervalSince1970)")
+    }
+
+    private func audit(_ screen: String) throws {
+        var issues: [String] = []
+        app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.005)).hover()
+        try app.performAccessibilityAudit(for: [.sufficientElementDescription, .hitRegion, .elementDetection, .parentChild]) { issue in
+            var what = "no element"
+            if let e = issue.element, e.exists { what = "type \(e.elementType.rawValue), id '\(e.identifier)', label '\(e.label)', frame \(e.frame)" }
+            issues.append("\(issue.compactDescription): \(issue.detailedDescription) [\(what)]")
+            return true
+        }
+        for i in issues { XCTFail("Accessibility audit on \(screen): \(i)") }
+    }
+}
+
+/// Phase 6 Batch C: the lookup tool on the Diagnostics screen, with synthetic results (DNSRESOLVER_MOCK_LOOKUP, Debug only) behind the
+/// extension's own one-at-a-time and per-minute gate. No network traffic; the owner's data is never touched (isolated simulation store).
+@MainActor final class LookupToolTests: XCTestCase {
+    private var app: XCUIApplication!
+    override func tearDown() { app?.terminate() }
+    private func el(_ id: String) -> XCUIElement { app.descendants(matching: .any)[id].firstMatch }
+    private func label(_ id: String, timeout: TimeInterval = 8) -> String {
+        let e = el(id)
+        XCTAssertTrue(e.waitForExistence(timeout: timeout), "\(id) missing")
+        return e.label.isEmpty ? (e.value as? String ?? "") : e.label
+    }
+    private func launch(engine: String? = nil, size: String? = nil) {
+        app?.terminate()
+        app = testBuildApp()
+        app.launchEnvironment["DNSRESOLVER_MOCK"] = "1"
+        app.launchEnvironment["DNSRESOLVER_RESET_SIMULATED"] = "1"
+        app.launchEnvironment["DNSRESOLVER_WINDOW_SCREEN"] = "primary"
+        app.launchEnvironment["DNSRESOLVER_MOCK_TRAFFIC"] = "ready"
+        app.launchEnvironment["DNSRESOLVER_MOCK_LOOKUP"] = "1"
+        if let engine { app.launchEnvironment["DNSRESOLVER_MOCK_ENGINE"] = engine }
+        if let size { app.launchEnvironment["DNSRESOLVER_WINDOW"] = size }
+        app.launchArguments += ["-ApplePersistenceIgnoreState", "YES"]
+        app.launch(); app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        waitForMainWindow(app)
+    }
+    private func useSelection() {
+        let apply = app.buttons["applyButton"]
+        XCTAssertTrue(apply.waitForExistence(timeout: 5)); apply.click()
+        XCTAssertTrue(app.buttons["restoreButton"].waitForExistence(timeout: 5))
+    }
+    private func openDiagnostics() {
+        XCTAssertTrue(app.windows.firstMatch.exists, "the app window is present")
+        el("nav.Diagnostics").click()
+        XCTAssertTrue(el("lookupCard").waitForExistence(timeout: 5))
+    }
+    /// Scrolls the page until all of `id` is inside the visible content (below the tab bar, above the window's lower edge). A sliver
+    /// at the edge counts as hittable to XCUI, but a click at its centre would land outside the page.
+    private func reach(_ id: String) {
+        let e = el(id)
+        XCTAssertTrue(e.waitForExistence(timeout: 5), "\(id) missing")
+        let w = app.windows.firstMatch.frame
+        let top = w.minY + 130, bottom = w.maxY - 12
+        func fits() -> Bool { let f = e.frame; return f.minY >= top && f.maxY <= bottom }
+        var dy = -80.0
+        for _ in 0..<30 where !fits() {
+            let before = e.frame.midY
+            let wantUp = e.frame.maxY > bottom
+            app.scrollViews.firstMatch.scroll(byDeltaX: 0, deltaY: dy)
+            let after = e.frame.midY
+            if after != before, (after < before) != wantUp { dy = -dy }      // moved the wrong way: reverse
+        }
+        XCTAssertTrue(fits() && e.isHittable, "\(id) is fully visible: \(e.frame) in window \(w)")
+    }
+    /// Types `name` into the field (replacing what is there), picks `type` when given, and submits with Return.
+    private func lookUp(_ name: String, type: String? = nil) {
+        if let type {
+            reach("lookup.type"); el("lookup.type").click()
+            let item = app.menuItems[type]
+            XCTAssertTrue(item.waitForExistence(timeout: 3), "type \(type) offered"); item.click()
+        }
+        reach("lookup.name")
+        let field = el("lookup.name")
+        field.click()
+        field.typeKey("a", modifierFlags: .command)
+        field.typeText(name + "\r")
+    }
+    private func headline(after previous: String? = nil) -> String {
+        let h = el("lookup.headline")
+        XCTAssertTrue(h.waitForExistence(timeout: 8), "a result is shown")
+        if let previous {
+            let deadline = Date().addingTimeInterval(8)
+            while Date() < deadline, (h.value as? String ?? h.label) == previous { usleep(100_000) }
+        }
+        return h.label.isEmpty ? (h.value as? String ?? "") : h.label
+    }
+    private func shot(_ name: String) {
+        usleep(500_000)
+        let a = XCTAttachment(data: app.windows.firstMatch.screenshot().pngRepresentation, uniformTypeIdentifier: "public.png")
+        a.name = name; a.lifetime = .keepAlways; add(a)
+    }
+    /// True once `id`'s spoken text satisfies `ok` (a row that a new result replaces in place).
+    private func waitFor(_ id: String, timeout: TimeInterval = 8, _ ok: (String) -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            let e = el(id)
+            if e.exists, ok(e.label.isEmpty ? (e.value as? String ?? "") : e.label) { return true }
+            usleep(100_000)
+        } while Date() < deadline
+        return false
+    }
+
+    func testUnavailableWhenOffAndInNativeMode() {
+        launch()
+        openDiagnostics()
+        XCTAssertTrue(label("lookup.unavailable").contains("not running"))
+        XCTAssertFalse(el("lookup.name").exists, "no input while there is nothing to ask")
+
+        launch(engine: "native")
+        useSelection()
+        openDiagnostics()
+        let why = label("lookup.unavailable")
+        XCTAssertTrue(why.contains("Native engine") && why.contains("never switches engines"), why)
+        XCTAssertFalse(el("lookup.name").exists)
+    }
+
+    func testAnswerDetailsCopyAndAccessibilityAtTheMinimumWindowSize() throws {
+        launch(size: "760x540")
+        useSelection()
+        openDiagnostics()
+        XCTAssertFalse(el("lookup.panel").exists, "compact until a lookup has run")
+        lookUp("www.example")
+        XCTAssertEqual(headline(), "Answered")
+        XCTAssertEqual(label("lookup.rcode"), "Response code: NOERROR (0)")
+        XCTAssertTrue(label("lookup.source").hasPrefix("Answered by: Resolver: a new encrypted exchange"))
+        XCTAssertTrue(label("lookup.resolver").contains("Example Resolver"))
+        XCTAssertTrue(label("lookup.filtering").hasPrefix("Filtering: No rule matched"))
+        XCTAssertTrue(label("lookup.dnssec").hasPrefix("DNSSEC: Not requested"))
+        XCTAssertTrue(label("lookup.record.0").hasSuffix("192.0.2.1"), label("lookup.record.0"))
+        let w = app.windows.firstMatch.frame
+        for id in ["lookup.name", "lookup.type", "lookup.record.1"] {
+            let f = el(id).frame
+            XCTAssertTrue(f.minX >= w.minX - 0.5 && f.maxX <= w.maxX + 0.5 && f.width > 20, "\(id) clipped: \(f) vs window \(w)")
+        }
+        // The fixture copies to a private pasteboard: this test never reads or replaces the user's clipboard.
+        let board = NSPasteboard(name: NSPasteboard.Name("com.dnsresolver.uitest.lookup"))
+        board.clearContents()
+        reach("lookup.copy"); el("lookup.copy").click()
+        XCTAssertTrue(waitFor("lookup.copy", timeout: 3) { $0 == "Copied" }, "the button confirms the copy")
+        var copied = ""
+        let until = Date().addingTimeInterval(3)
+        while copied.isEmpty, Date() < until { copied = board.string(forType: .string) ?? ""; if copied.isEmpty { usleep(100_000) } }
+        board.clearContents()
+        XCTAssertTrue(copied.hasPrefix("Lookup: www.example · A") && copied.contains("answer\twww.example\t300 s\tA\t192.0.2.1"),
+                      "copied text has the lookup and its records (\(copied.count) characters)")
+        shot("lookup-760x540-answer")
+        // The name field keeps keyboard focus after Return. macOS limitation, not an app defect: a focused SwiftUI text field fails the
+        // parent/child check with "no element" (see testAccessibilityAuditWithConfigurationIDFocused). Only that exact issue is expected;
+        // every other audit issue on this screen still fails the test.
+        let known = XCTExpectedFailure.Options()
+        known.issueMatcher = { $0.compactDescription.contains("Parent/Child mismatch") && $0.compactDescription.contains("[no element") }
+        known.isStrict = false
+        XCTExpectFailure("macOS: a focused text field's editor is not a child of its parent in the accessibility tree", options: known) {
+            do { try audit("Diagnostics with a lookup result") } catch { XCTFail("audit could not run: \(error)") }
+        }
+    }
+
+    func testEachOutcomeIsNamed() {
+        launch()
+        useSelection()
+        openDiagnostics()
+        lookUp("blocked.example")
+        XCTAssertEqual(headline(), "Blocked by your filtering")
+        XCTAssertTrue(label("lookup.filtering").contains("Rule: ||blocked.example^"))
+        XCTAssertFalse(el("lookup.resolver").exists, "no resolver is named for an answer made here")
+        lookUp("nx.example")
+        XCTAssertEqual(headline(after: "Blocked by your filtering"), "Name does not exist (NXDOMAIN)")
+        XCTAssertTrue(label("lookup.detail").contains("not a connection failure"))
+        lookUp("filtered.example")
+        XCTAssertEqual(headline(after: "Name does not exist (NXDOMAIN)"), "Blocked by the resolver")
+        XCTAssertTrue(label("lookup.ede.15").hasPrefix("Blocked (15): From the resolver"))
+        lookUp("fail.example")
+        XCTAssertEqual(headline(after: "Blocked by the resolver"), "No answer: the resolver timed out")
+        lookUp("long.example", type: "TXT")
+        XCTAssertEqual(headline(after: "No answer: the resolver timed out"), "Answered")
+        XCTAssertTrue(label("lookup.recordsNote").hasPrefix("11 more records not shown"))
+        XCTAssertTrue(label("lookup.record.0").contains("Cut at 1,024 characters"))
+        lookUp("signed.example", type: "DS")
+        XCTAssertTrue(waitFor("lookup.dnssec") { $0.hasPrefix("DNSSEC: Validated by the resolver (AD)") }, label("lookup.dnssec"))
+    }
+
+    /// Ten admitted lookups inside one minute, then an eleventh is refused. Each is confirmed admitted (its name is shown with its result)
+    /// and the ten must finish well inside the 60 s window, or the test says so rather than reporting a wrong limit.
+    func testTheMinuteLimitHolds() {
+        launch()
+        useSelection()
+        openDiagnostics()
+        let start = Date()
+        for i in 0..<10 {
+            lookUp("ok\(i).example")
+            XCTAssertTrue(waitFor("lookup.asked") { $0.hasPrefix("ok\(i).example") } && headline() == "Answered", "lookup \(i + 1) answered")
+        }
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertLessThan(elapsed, 50, "ten lookups took \(Int(elapsed)) s; the limit test needs them inside one minute")
+        lookUp("eleventh.example")
+        XCTAssertEqual(headline(after: "Answered"), "Limit reached")
+        XCTAssertTrue(label("lookup.detail").contains("At most 10 lookups a minute"))
+    }
+
+    func testCancelWithEscapeFreesTheSlotAndBadInputIsExplained() {
+        launch()
+        useSelection()
+        openDiagnostics()
+        lookUp("slow.example")
+        XCTAssertTrue(label("lookup.status").contains("slow.example"))
+        XCTAssertTrue(el("lookup.cancel").exists)
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertEqual(headline(), "Lookup cancelled")
+        lookUp("after.example")
+        XCTAssertEqual(headline(after: "Lookup cancelled"), "Answered", "the slot was freed")
+        lookUp("bad name!")
+        XCTAssertTrue(label("lookup.problem").contains("Enter a host name"))
+    }
+
+    /// Phase 6 Batch D: Fresh answer is marked, skips the cache, and leaves the cached answer as it was.
+    func testFreshAnswerIsMarkedAndLeavesTheCacheAlone() {
+        launch()
+        useSelection()
+        openDiagnostics()
+        lookUp("fresh.example")
+        XCTAssertEqual(headline(), "Answered")
+        XCTAssertTrue(label("lookup.cache").hasSuffix("Miss"), label("lookup.cache"))
+        lookUp("fresh.example")
+        XCTAssertTrue(waitFor("lookup.badge") { $0 == "From the cache" }, "a repeated lookup comes from the cache")
+        reach("lookup.fresh"); el("lookup.fresh").click()
+        lookUp("fresh.example")
+        XCTAssertTrue(waitFor("lookup.badge") { $0 == "Fresh answer from the resolver" }, "marked as a Fresh answer from the resolver")
+        XCTAssertTrue(label("lookup.cache").contains("Not read or written"), label("lookup.cache"))
+        // A name decided on this Mac is not a fresh answer from the resolver, and says so.
+        lookUp("blocked.example")
+        XCTAssertTrue(waitFor("lookup.badge") { $0 == "Blocked on this Mac · resolver not asked" }, "a locally blocked name is not sent anywhere")
+        reach("lookup.fresh"); el("lookup.fresh").click()
+        lookUp("fresh.example")
+        XCTAssertTrue(waitFor("lookup.badge") { $0 == "From the cache" }, "the cache still holds the earlier answer")
+    }
+
+    /// Measurement only (DNS_LOOKUP_MEASURE=1): holds each condition 20 s and prints when it starts, for an external sample of the
+    /// app's CPU time, idle wakeups and memory. Stops at once, saying so, if the app window is gone (it is never brought back).
+    func testMeasureLookupOpenUseLeaveAndMinimise() throws {
+        guard ProcessInfo.processInfo.environment["DNS_LOOKUP_MEASURE"] == "1" else { throw XCTSkip("DNS_LOOKUP_MEASURE not set") }
+        launch()
+        useSelection()
+        func hold(_ name: String) {
+            print("LOOKUP-MEASURE>>> \(name) \(Date().timeIntervalSince1970)")
+            Thread.sleep(forTimeInterval: 20)
+        }
+        func window(_ step: String) throws {
+            guard app.windows.firstMatch.exists else { XCTFail("the app window was gone before \(step)"); throw XCTSkip("window gone") }
+        }
+        el("nav.Providers").click(); hold("closed-providers")
+        try window("open"); openDiagnostics(); hold("open-idle")
+        try window("use")
+        print("LOOKUP-MEASURE>>> using \(Date().timeIntervalSince1970)")
+        for n in ["www.example", "nx.example", "filtered.example", "cached.example", "routed.example", "rebind.example", "signed.example"] { lookUp(n); usleep(400_000) }
+        lookUp("long.example", type: "TXT"); XCTAssertTrue(el("lookup.record.49").waitForExistence(timeout: 8)); hold("open-after-lookups")
+        try window("leave"); el("nav.Providers").click(); hold("left-diagnostics")
+        try window("reopen"); openDiagnostics(); reach("traffic.details"); el("traffic.details").click()
+        app.typeKey("m", modifierFlags: .command); hold("open-minimised")
+        print("LOOKUP-MEASURE>>> end \(Date().timeIntervalSince1970)")
+    }
+
+    private func audit(_ screen: String) throws {
+        var issues: [String] = []
+        app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.005)).hover()
+        try app.performAccessibilityAudit(for: [.sufficientElementDescription, .hitRegion, .elementDetection, .parentChild]) { issue in
+            var what = "no element"
+            if let e = issue.element, e.exists { what = "type \(e.elementType.rawValue), id '\(e.identifier)', label '\(e.label)', frame \(e.frame)" }
+            issues.append("\(issue.compactDescription): \(issue.detailedDescription) [\(what)]")
+            return true
+        }
+        for i in issues { XCTFail("Accessibility audit on \(screen): \(i)") }
+    }
+}
+
+/// Phase 6 Batch D: query inspection, with the Debug fixture (DNSRESOLVER_MOCK_INSPECTION): a real in-process inspector fed synthetic
+/// lookups of reserved example names. No traffic and nothing of the user's is shown or captured.
+@MainActor final class InspectionTests: XCTestCase {
+    private var app: XCUIApplication!
+    override func tearDown() { app?.terminate() }
+    private func el(_ id: String) -> XCUIElement { app.descendants(matching: .any)[id].firstMatch }
+    private func text(_ e: XCUIElement) -> String { e.label.isEmpty ? (e.value as? String ?? "") : e.label }
+    private var rows: XCUIElementQuery { app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'inspection.row.'")) }
+
+    private func launch(mode: String = "steady", size: String? = nil, select: Bool = true) {
+        app?.terminate()
+        app = testBuildApp()
+        app.launchEnvironment["DNSRESOLVER_MOCK"] = "1"
+        app.launchEnvironment["DNSRESOLVER_RESET_SIMULATED"] = "1"
+        app.launchEnvironment["DNSRESOLVER_WINDOW_SCREEN"] = "primary"
+        app.launchEnvironment["DNSRESOLVER_MOCK_TRAFFIC"] = "ready"
+        app.launchEnvironment["DNSRESOLVER_MOCK_LOOKUP"] = "1"
+        app.launchEnvironment["DNSRESOLVER_MOCK_INSPECTION"] = mode
+        if let size { app.launchEnvironment["DNSRESOLVER_WINDOW"] = size }
+        app.launchArguments += ["-ApplePersistenceIgnoreState", "YES"]
+        app.launch(); app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        waitForMainWindow(app)
+        if select {
+            let apply = app.buttons["applyButton"]
+            XCTAssertTrue(apply.waitForExistence(timeout: 5)); apply.click()
+            XCTAssertTrue(app.buttons["restoreButton"].waitForExistence(timeout: 5))
+        }
+    }
+    private func openDiagnostics() {
+        XCTAssertTrue(app.windows.firstMatch.exists, "the app window is present")
+        el("nav.Diagnostics").click()
+        XCTAssertTrue(el("inspectionCard").waitForExistence(timeout: 5))
+    }
+    /// Scrolls until `id` is inside the visible content; with `top`, only its top edge (for an element taller than the window).
+    private func reach(_ id: String, top: Bool = false) {
+        let e = el(id)
+        XCTAssertTrue(e.waitForExistence(timeout: 5), "\(id) missing")
+        let w = app.windows.firstMatch.frame
+        let upper = w.minY + 130, lower = w.maxY - 12
+        func fits() -> Bool { let f = e.frame; return top ? (f.minY >= upper && f.minY <= lower - 80) : (f.minY >= upper && f.maxY <= lower) }
+        var dy = -80.0
+        for _ in 0..<40 where !fits() {
+            let before = e.frame.midY
+            let wantUp = top ? e.frame.minY > lower - 80 : e.frame.maxY > lower
+            app.scrollViews.firstMatch.scroll(byDeltaX: 0, deltaY: dy)
+            let after = e.frame.midY
+            if after != before, (after < before) != wantUp { dy = -dy }
+        }
+        XCTAssertTrue(fits(), "\(id) is in view: \(e.frame) in window \(w)")
+    }
+    private func waitFor(_ id: String, timeout: TimeInterval = 8, _ ok: (String) -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            let e = el(id)
+            if e.exists, ok(text(e)) { return true }
+            usleep(100_000)
+        } while Date() < deadline
+        return false
+    }
+    private func gone(_ id: String, timeout: TimeInterval = 8) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while el(id).exists, Date() < deadline { usleep(100_000) }
+        return !el(id).exists
+    }
+    /// The Diagnostics tab says that a capture runs (VoiceOver reads it; the dot drawn on the tab is part of the button).
+    private func recordingShown() -> Bool { (el("nav.Diagnostics").value as? String) == "Query inspection recording" }
+    private func recordingCleared(timeout: TimeInterval = 3) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while recordingShown(), Date() < deadline { usleep(100_000) }
+        return !recordingShown()
+    }
+    private func visibleRowTexts() -> [String] { rows.allElementsBoundByIndex.prefix(30).map { text($0) } }
+    private func shot(_ name: String) {
+        usleep(500_000)
+        let a = XCTAttachment(data: app.windows.firstMatch.screenshot().pngRepresentation, uniformTypeIdentifier: "public.png")
+        a.name = name; a.lifetime = .keepAlways; add(a)
+    }
+
+    func testOffUntilStartedWithThePrivacyNotice() {
+        launch(select: false)
+        openDiagnostics()
+        XCTAssertTrue(waitFor("inspection.unavailable") { $0.contains("not running") })
+        XCTAssertFalse(el("inspection.start").exists)
+
+        launch()
+        openDiagnostics()
+        XCTAssertTrue(waitFor("inspection.privacy") { $0.contains("reveal what you browse") && $0.contains("never saved, logged or exported") })
+        XCTAssertTrue(el("inspection.start").exists, "off until the user starts it")
+        XCTAssertFalse(el("inspection.list").exists)
+        XCTAssertFalse(recordingShown())
+    }
+
+    func testStartSearchFilterClearAndStopAtTheMinimumWindowSize() throws {
+        launch(size: "760x540")
+        openDiagnostics()
+        reach("inspection.start"); el("inspection.start").click()
+        XCTAssertTrue(waitFor("inspection.status") { $0.contains("recording") && $0.contains("15 min left") }, text(el("inspection.status")))
+        XCTAssertTrue(recordingShown(), "the Diagnostics tab shows that a capture runs")
+        reach("inspection.list", top: true)
+        XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 8), "entries are listed")
+
+        reach("inspection.search")
+        el("inspection.search").click(); el("inspection.search").typeText("ads")
+        XCTAssertTrue(waitFor("inspection.list", timeout: 3) { _ in self.visibleRowTexts().allSatisfy { $0.contains("ads.") } && !self.visibleRowTexts().isEmpty },
+                      "search keeps only matching names: \(visibleRowTexts())")
+        el("inspection.search").typeKey("a", modifierFlags: .command); el("inspection.search").typeKey(.delete, modifierFlags: [])
+        reach("inspection.filter"); el("inspection.filter").click()
+        let blocked = app.menuItems["Blocked"]
+        XCTAssertTrue(blocked.waitForExistence(timeout: 3)); blocked.click()
+        XCTAssertTrue(waitFor("inspection.list", timeout: 3) { _ in
+            let t = self.visibleRowTexts(); return !t.isEmpty && t.allSatisfy { $0.contains("Blocked by") || $0.contains("blocked by the resolver") }
+        }, "the filter keeps only blocked lookups: \(visibleRowTexts())")
+        shot("inspection-760x540-filtered")
+        el("inspection.filter").click(); app.menuItems["All"].click()
+
+        reach("inspection.clear"); el("inspection.clear").click()
+        XCTAssertTrue(waitFor("inspection.empty", timeout: 3) { $0.hasPrefix("No lookups yet") }, "Clear erases the list here at once")
+        XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 8), "new lookups are listed after a clear")
+        XCTAssertTrue(waitFor("inspection.status") { $0.contains("recording") })
+
+        // The search field keeps keyboard focus: a focused SwiftUI text field fails the parent/child check with "no element" on macOS
+        // (see testAccessibilityAuditWithConfigurationIDFocused). Only that exact issue is expected; every other issue fails the test.
+        let known = XCTExpectedFailure.Options()
+        known.issueMatcher = { $0.compactDescription.contains("Parent/Child mismatch") && $0.compactDescription.contains("[no element") }
+        known.isStrict = false
+        XCTExpectFailure("macOS: a focused text field's editor is not a child of its parent in the accessibility tree", options: known) {
+            do { try audit("Diagnostics with query inspection") } catch { XCTFail("audit could not run: \(error)") }
+        }
+
+        reach("inspection.stop"); el("inspection.stop").click()
+        XCTAssertTrue(el("inspection.start").waitForExistence(timeout: 3), "Stop ends the capture")
+        XCTAssertTrue(gone("inspection.list", timeout: 3) && recordingCleared(), "nothing is kept or shown after Stop")
+        XCTAssertEqual(rows.count, 0)
+    }
+
+    func testAFullBufferLeavingTheScreenAndExpiry() {
+        launch(mode: "full")
+        openDiagnostics()
+        reach("inspection.start"); el("inspection.start").click()
+        XCTAssertTrue(waitFor("inspection.status") { $0.contains("200 lookups") && $0.contains("older removed") }, text(el("inspection.status")))
+        el("nav.Providers").click()
+        XCTAssertTrue(recordingShown(), "the capture goes on, and says so, while Diagnostics is closed")
+        openDiagnostics()
+        XCTAssertTrue(waitFor("inspection.status", timeout: 10) { $0.contains("recording") && $0.contains("200 lookups") }, "the list is read again on return")
+
+        launch(mode: "short")
+        openDiagnostics()
+        reach("inspection.start"); el("inspection.start").click()
+        XCTAssertTrue(waitFor("inspection.status") { $0.contains("recording") })
+        XCTAssertTrue(el("inspection.start").waitForExistence(timeout: 20), "the capture ended by itself")
+        XCTAssertTrue(gone("inspection.list", timeout: 3) && recordingCleared(), "and nothing is kept")
+    }
+
+    /// Owner, 2026-12-19: switching screens and closing the window keep a capture going; quitting ends it, and a new run starts with
+    /// nothing captured and nothing resumed.
+    func testClosingTheWindowKeepsTheCaptureAndQuittingEndsIt() {
+        launch()
+        openDiagnostics()
+        reach("inspection.start"); el("inspection.start").click()
+        XCTAssertTrue(waitFor("inspection.status") { $0.contains("recording") })
+        app.typeKey("w", modifierFlags: .command)
+        XCTAssertTrue(app.windows["main"].waitForNonExistence(timeout: 5), "the window closed")
+        XCTAssertEqual(app.state, .runningForeground, "the app keeps running with its window closed")
+        // Help opens the window again (as the Help menu does for a user): the capture is still running.
+        app.menuBars.menuBarItems["Help"].click()
+        app.menuBars.menuBarItems["Help"].menuItems["DNS Resolver Help"].click()
+        XCTAssertTrue(app.windows["main"].waitForExistence(timeout: 5), "the window opens again")
+        XCTAssertTrue(recordingShown(), "the capture kept running while the window was closed")
+        openDiagnostics()
+        XCTAssertTrue(waitFor("inspection.status") { $0.contains("recording") })
+        app.typeKey("w", modifierFlags: .command)
+        XCTAssertTrue(app.windows["main"].waitForNonExistence(timeout: 5), "the window closed again")
+        // Quit from the app menu (with no window open, the menu is where a user quits).
+        app.menuBars.menuBarItems["DNS Resolver"].click()
+        app.menuBars.menuBarItems["DNS Resolver"].menuItems["Quit DNS Resolver"].click()
+        XCTAssertTrue(app.wait(for: .notRunning, timeout: 10), "Quit ends the app")
+
+        launch()
+        openDiagnostics()
+        XCTAssertTrue(el("inspection.start").waitForExistence(timeout: 5), "a new run starts with no capture")
+        XCTAssertFalse(recordingShown(), "and nothing says one is recording")
+        XCTAssertFalse(el("inspection.list").exists)
+    }
+
+    /// Measurement only (DNS_INSPECTION_MEASURE=1): holds each condition 20 s and prints when it starts, for an external sample of the
+    /// app's CPU time, idle wakeups and memory. Stops, saying so, if the app window is gone (it is never brought back).
+    func testMeasureInspectionOffOnFullClosedAndMinimised() throws {
+        guard ProcessInfo.processInfo.environment["DNS_INSPECTION_MEASURE"] == "1" else { throw XCTSkip("DNS_INSPECTION_MEASURE not set") }
+        launch(mode: "full")
+        func hold(_ name: String) {
+            print("INSPECT-MEASURE>>> \(name) \(Date().timeIntervalSince1970)")
+            Thread.sleep(forTimeInterval: 20)
+        }
+        func window(_ step: String) throws {
+            guard app.windows.firstMatch.exists else { XCTFail("the app window was gone before \(step)"); throw XCTSkip("window gone") }
+        }
+        el("nav.Providers").click(); hold("off-closed")
+        try window("open"); openDiagnostics(); hold("off-open")
+        try window("start"); reach("inspection.start"); el("inspection.start").click()
+        XCTAssertTrue(waitFor("inspection.status") { $0.contains("200 lookups") })
+        reach("inspection.list", top: true); hold("on-open-full")
+        try window("close"); el("nav.Providers").click(); hold("on-closed")
+        try window("reopen"); openDiagnostics(); reach("inspection.list", top: true); hold("on-open-again")
+        try window("stop"); reach("inspection.stop"); el("inspection.stop").click(); hold("stopped-open")
+        try window("restart"); reach("inspection.start"); el("inspection.start").click()
+        app.typeKey("m", modifierFlags: .command); hold("on-minimised")
+        print("INSPECT-MEASURE>>> end \(Date().timeIntervalSince1970)")
+    }
+
+    private func audit(_ screen: String) throws {
+        var issues: [String] = []
+        app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.005)).hover()
+        try app.performAccessibilityAudit(for: [.sufficientElementDescription, .hitRegion, .elementDetection, .parentChild]) { issue in
+            var what = "no element"
+            if let e = issue.element, e.exists { what = "type \(e.elementType.rawValue), id '\(e.identifier)', label '\(e.label)', frame \(e.frame)" }
+            issues.append("\(issue.compactDescription): \(issue.detailedDescription) [\(what)]")
+            return true
+        }
+        for i in issues { XCTFail("Accessibility audit on \(screen): \(i)") }
+    }
+}
+
+/// Phase 6 Batch E: the sanitized diagnostic report. Debug fixtures only: simulated engine and traffic, the inspection fixture, planted
+/// synthetic values (DNSRESOLVER_MOCK_REPORT) and a stand-in for the save panel (DNSRESOLVER_MOCK_EXPORT). Files go to a fresh folder in
+/// the test runner's temporary directory and are removed afterwards. The clipboard is never used.
+@MainActor final class ReportTests: XCTestCase {
+    private var app: XCUIApplication!
+    private var folder: URL?
+    override func tearDown() {
+        app?.terminate()
+        if let folder { try? FileManager.default.removeItem(at: folder) }
+    }
+    private func el(_ id: String) -> XCUIElement { app.descendants(matching: .any)[id].firstMatch }
+    private func text(_ e: XCUIElement) -> String { e.label.isEmpty ? (e.value as? String ?? "") : e.label }
+    /// Documentation addresses, reserved names and a made-up path planted by the fixture; none may reach the preview or the file.
+    private let planted = ["192.0.2.77", "fd00:abcd", "corp-secret", "/Users/someone", "abc123secret", "198.51.100", "2001:0db8", "203.0.113.9",
+                           "secret-route", "dns.example",
+                           // 7F privacy correction: the shapes that kept part of a name (the fixture logs one of each).
+                           "corp-zq", "उदाहरण", "zq8profile", "alice.zq", "192.0.2.44", "1a2b3c4d", "provider.test"]
+    private let sectionIDs = ["about", "versions", "engine", "resolver", "checks", "traffic", "transport", "policy", "inspection", "limits", "log"]
+
+    private func launch(export: String, engine: String? = nil, size: String? = nil, light: Bool = false, report: String = "planted", delay: Double? = nil) {
+        app?.terminate()
+        app = testBuildApp()
+        app.launchEnvironment["DNSRESOLVER_MOCK"] = "1"
+        app.launchEnvironment["DNSRESOLVER_RESET_SIMULATED"] = "1"
+        app.launchEnvironment["DNSRESOLVER_WINDOW_SCREEN"] = "primary"
+        app.launchEnvironment["DNSRESOLVER_MOCK_TRAFFIC"] = "ready"
+        app.launchEnvironment["DNSRESOLVER_MOCK_LOOKUP"] = "1"
+        app.launchEnvironment["DNSRESOLVER_MOCK_INSPECTION"] = "steady"
+        app.launchEnvironment["DNSRESOLVER_MOCK_REPORT"] = report
+        app.launchEnvironment["DNSRESOLVER_MOCK_EXPORT"] = export
+        if let delay { app.launchEnvironment["DNSRESOLVER_MOCK_REPORT_DELAY"] = String(delay) }
+        if let engine { app.launchEnvironment["DNSRESOLVER_MOCK_ENGINE"] = engine }
+        if let size { app.launchEnvironment["DNSRESOLVER_WINDOW"] = size }
+        app.launchArguments += ["-ApplePersistenceIgnoreState", "YES"]
+        if light { app.launchArguments += ["-AppleInterfaceStyle", "Light"] }
+        app.launch(); app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        waitForMainWindow(app)
+        let apply = app.buttons["applyButton"]
+        XCTAssertTrue(apply.waitForExistence(timeout: 5)); apply.click()
+        XCTAssertTrue(app.buttons["restoreButton"].waitForExistence(timeout: 5))
+        el("nav.Diagnostics").click()
+        XCTAssertTrue(el("report.export").waitForExistence(timeout: 5))
+    }
+    private func reach(_ id: String) {
+        let e = el(id)
+        XCTAssertTrue(e.waitForExistence(timeout: 5), "\(id) missing")
+        let w = app.windows["main"].frame
+        func fits() -> Bool { e.frame.minY >= w.minY + 130 && e.frame.maxY <= w.maxY - 12 }
+        var dy = -80.0
+        for _ in 0..<40 where !fits() {
+            let before = e.frame.midY, wantUp = e.frame.maxY > w.maxY - 12
+            app.windows["main"].scrollViews.firstMatch.scroll(byDeltaX: 0, deltaY: dy)
+            if e.frame.midY != before, (e.frame.midY < before) != wantUp { dy = -dy }
+        }
+        XCTAssertTrue(fits(), "\(id) is in view")
+    }
+    private func waitFor(_ id: String, timeout: TimeInterval = 8, _ ok: (String) -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            let e = el(id)
+            if e.exists, ok(text(e)) { return true }
+            usleep(100_000)
+        } while Date() < deadline
+        return false
+    }
+    /// The export button heads the page: scrolls the page back to its top (until it stops moving), where the button shows below the tab bar.
+    private func toTop(_ id: String) {
+        let e = el(id)
+        XCTAssertTrue(e.waitForExistence(timeout: 5), "\(id) missing")
+        var dy = 400.0
+        for _ in 0..<30 {
+            let before = e.frame.minY
+            app.windows["main"].scrollViews.firstMatch.scroll(byDeltaX: 0, deltaY: dy)
+            let after = e.frame.minY
+            if after == before { break }               // at the top
+            if after < before { dy = -dy }             // moved the wrong way: reverse
+        }
+        XCTAssertTrue(e.isHittable, "\(id) is in view: \(e.frame)")
+    }
+    private func openReport(timeout: TimeInterval = 5) -> [String: String] {
+        toTop("report.export"); el("report.export").click()
+        XCTAssertTrue(el("reportSheet").waitForExistence(timeout: timeout), "the preview opens")
+        var out: [String: String] = [:]
+        for id in sectionIDs where el("report.section.\(id)").exists { out[id] = text(el("report.section.\(id)")) }
+        return out
+    }
+    private func shot(_ name: String) {
+        usleep(500_000)
+        let a = XCTAttachment(data: app.windows.firstMatch.screenshot().pngRepresentation, uniformTypeIdentifier: "public.png")
+        a.name = name; a.lifetime = .keepAlways; add(a)
+    }
+    private func audit(_ screen: String) throws {
+        var issues: [String] = []
+        try app.performAccessibilityAudit(for: [.sufficientElementDescription, .hitRegion, .elementDetection, .parentChild]) { issue in
+            var what = "no element"
+            if let e = issue.element, e.exists { what = "type \(e.elementType.rawValue), id '\(e.identifier)', label '\(e.label)', frame \(e.frame)" }
+            issues.append("\(issue.compactDescription): \(issue.detailedDescription) [\(what)]")
+            return true
+        }
+        if !issues.isEmpty { print("AXTREE>>>\n\(app.debugDescription)\n<<<AXTREE") }
+        for i in issues { XCTFail("Accessibility audit on \(screen): \(i)") }
+    }
+
+    func testPreviewMatchesTheSavedOwnerOnlyFileWithoutPlantedValuesWhileInspecting() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("report-ui-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        folder = dir
+        launch(export: dir.path, size: "760x540")
+        reach("inspection.start"); el("inspection.start").click()
+        XCTAssertTrue(waitFor("inspection.status") { $0.contains("recording") })
+        XCTAssertTrue(waitFor("inspection.list", timeout: 10) { _ in true })
+
+        let sections = openReport()
+        XCTAssertEqual(Set(sections.keys), Set(sectionIDs), "every section is shown")
+        let all = sections.values.joined(separator: "\n")
+        for p in planted { XCTAssertFalse(all.contains(p), "planted value \(p) is not in the preview") }
+        XCTAssertFalse(all.contains(".site"), "no name the capture holds is in the report")
+        XCTAssertTrue(sections["inspection"]?.contains("Running. Its entries are never included") == true, sections["inspection"] ?? "")
+        let log = sections["log"] ?? ""
+        XCTAssertTrue(log.contains("‹address›") && log.contains("‹url›") && log.contains("‹path›") && log.contains("‹name›"), log)
+        XCTAssertTrue(log.contains("‹url› failed second line"), "a record with a line break stays on one line")
+        XCTAssertTrue(sections["checks"]?.contains("[Warning] Planted: Server ‹address› for ‹name›") == true, sections["checks"] ?? "")
+        shot("report-760x540")
+        try audit("Diagnostic report preview")
+
+        el("report.save").click()
+        XCTAssertTrue(waitFor("report.outcome") { $0.hasPrefix("Saved as") }, text(el("report.outcome")))
+        let file = dir.appendingPathComponent("DNS Resolver diagnostic report.txt")
+        let saved = try String(contentsOf: file, encoding: .utf8)
+        for (id, body) in sections { XCTAssertTrue(saved.contains(body), "the file holds section \(id) exactly as previewed") }
+        for p in planted { XCTAssertFalse(saved.contains(p), "planted value \(p) is not in the file") }
+        let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(mode?.intValue, 0o600, "readable by this account only")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), [file.lastPathComponent], "no other file is left")
+        XCTAssertEqual(text(el("report.cancel")), "Done")
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(el("reportSheet").waitForNonExistence(timeout: 3), "Escape closes the preview")
+    }
+
+    /// Phase 7 Batch 7F: the largest report (the activity log full, 2,000 synthetic records, the newest 200 kept) is made off the main
+    /// thread and still previews exactly what is saved, owner-only, with nothing planted left in it.
+    func testLargestReportPreviewMatchesTheSavedFile() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("report-ui-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        folder = dir
+        launch(export: dir.path, report: "full")
+        let sections = openReport(timeout: 20)
+        XCTAssertEqual(Set(sections.keys), Set(sectionIDs), "every section is shown")
+        let log = sections["log"] ?? ""
+        XCTAssertTrue(log.hasPrefix("200 records (the newest 200 of "), String(log.prefix(80)))
+        let all = sections.values.joined(separator: "\n")
+        // P7F-01: the whole synthetic host name goes, not only its identifier label.
+        for p in planted + ["192.0.2.", "2001:db8::", "host12.", ".example.net", "/Users/someone"] { XCTAssertFalse(all.contains(p), "\(p) is not in the preview") }
+        el("report.save").click()
+        XCTAssertTrue(waitFor("report.outcome") { $0.hasPrefix("Saved as") }, text(el("report.outcome")))
+        let file = dir.appendingPathComponent("DNS Resolver diagnostic report.txt")
+        let saved = try String(contentsOf: file, encoding: .utf8)
+        for (id, body) in sections { XCTAssertTrue(saved.contains(body), "the file holds section \(id) exactly as previewed") }
+        let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(mode?.intValue, 0o600, "readable by this account only")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), [file.lastPathComponent], "no other file is left")
+    }
+
+    /// 7F privacy correction: Export on the activity log uses the report's rules, so the saved log holds nothing the report removes.
+    /// (Copy shares the same text; it is not pressed here, so no test touches the clipboard.)
+    func testExportedLogHasNothingTheReportRemoves() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("log-ui-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        folder = dir
+        launch(export: dir.path)
+        // The card's identifier covers its controls, so the button is found by its label.
+        reach("Export sanitized log"); el("Export sanitized log").click()
+        let file = dir.appendingPathComponent("dns-resolver-log.txt")
+        let deadline = Date().addingTimeInterval(10)
+        while !FileManager.default.fileExists(atPath: file.path), Date() < deadline { usleep(100_000) }
+        let saved = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertTrue(saved.hasPrefix("DNS Resolver diagnostic log (sanitized:"), String(saved.prefix(120)))
+        XCTAssertTrue(saved.contains("op=f7f7f7"), "the planted records are in the export")
+        XCTAssertTrue(saved.contains("Exchange failed for ‹name›") && saved.contains("Change requested: resolver ‹id› over DoH."), saved)
+        for p in planted { XCTAssertFalse(saved.contains(p), "\(p) is not in the exported log") }
+        let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(mode?.intValue, 0o600, "readable by this account only")
+    }
+
+    /// Pressing Export again while a report is being made adds nothing: one preview opens, and none follows once it is closed.
+    func testRepeatedPressesWhileAReportIsBeingMadeOpenOnePreview() {
+        launch(export: "cancel", delay: 1.5)
+        toTop("report.export")
+        for _ in 0..<3 { el("report.export").click() }
+        XCTAssertTrue(el("reportSheet").waitForExistence(timeout: 8), "the preview opens")
+        XCTAssertEqual(app.sheets.count, 1, "one preview")
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(el("reportSheet").waitForNonExistence(timeout: 3))
+        XCTAssertFalse(el("reportSheet").waitForExistence(timeout: 3), "no second preview follows")
+        el("report.export").click()
+        XCTAssertTrue(el("reportSheet").waitForExistence(timeout: 8), "a new export works afterwards")
+    }
+
+    /// Leaving the screen while a report is being made: no preview opens later, here or after coming back. That the work itself
+    /// stops is checked in the package tests (Phase7ReportExportTests).
+    func testLeavingTheScreenWhileAReportIsBeingMadeOpensNoPreview() {
+        launch(export: "cancel", delay: 2)
+        toTop("report.export")
+        el("report.export").click()
+        el("nav.Overview").click()
+        XCTAssertFalse(el("reportSheet").waitForExistence(timeout: 4), "no preview opens after leaving")
+        el("nav.Diagnostics").click()
+        XCTAssertTrue(el("report.export").waitForExistence(timeout: 5))
+        XCTAssertFalse(el("reportSheet").waitForExistence(timeout: 3), "the cancelled report does not open on return")
+        toTop("report.export")
+        el("report.export").click()
+        XCTAssertTrue(el("reportSheet").waitForExistence(timeout: 8), "a new export works afterwards")
+    }
+
+    /// 7F: closing the window while a report is being made is the same as leaving the screen: no preview opens later, and a new
+    /// export works once the window is back.
+    func testClosingTheWindowWhileAReportIsBeingMadeOpensNoPreview() {
+        launch(export: "cancel", delay: 2)
+        toTop("report.export")
+        el("report.export").click()
+        app.typeKey("w", modifierFlags: .command)
+        XCTAssertTrue(app.windows["main"].waitForNonExistence(timeout: 5), "the window closed")
+        sleep(3)                                            // past the moment the report would have been ready
+        app.menuBars.menuBarItems["Help"].click()
+        app.menuBars.menuBarItems["Help"].menuItems["DNS Resolver Help"].click()
+        XCTAssertTrue(app.windows["main"].waitForExistence(timeout: 5), "the window opens again")
+        XCTAssertFalse(el("reportSheet").waitForExistence(timeout: 2), "the cancelled report does not open")
+        el("nav.Diagnostics").click()
+        toTop("report.export")
+        el("report.export").click()
+        XCTAssertTrue(el("reportSheet").waitForExistence(timeout: 8), "a new export works afterwards")
+    }
+
+    /// 7F: the resolver is switched (from the menu bar, so the screen stays open) while a report is being made, with query inspection
+    /// recording all along. The report describes the moment Export was pressed: its Resolver section is the one a report made just
+    /// before shows, a report made just after shows the new resolver, and the preview still equals the saved file.
+    func testSwitchingTheResolverWhileAReportIsBeingMadeKeepsTheSnapshot() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("report-ui-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        folder = dir
+        launch(export: dir.path, delay: 2)
+        reach("inspection.start"); el("inspection.start").click()
+        XCTAssertTrue(waitFor("inspection.status") { $0.contains("recording") })
+        let before = openReport(timeout: 8)["resolver"] ?? ""
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(el("reportSheet").waitForNonExistence(timeout: 3))
+
+        let item = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "title BEGINSWITH 'DNS Resolver: ' OR label BEGINSWITH 'DNS Resolver: '")).firstMatch
+        guard item.waitForExistence(timeout: 5) else { throw XCTSkip("blocked: the menu-bar item is not reachable") }
+        toTop("report.export"); el("report.export").click()
+        item.click()
+        // The first quick-switch row without a check mark: another resolver.
+        let rows = app.buttons.matching(NSPredicate(format: "label CONTAINS ' DoH' OR label CONTAINS ' DoT' OR label CONTAINS ' DoQ' OR label CONTAINS ' DoH3'"))
+        guard rows.count > 1 else { app.typeKey(.escape, modifierFlags: []); throw XCTSkip("blocked: the menu-bar panel's rows are not reachable") }
+        let target = (0..<rows.count).map { rows.element(boundBy: $0) }.first { !$0.label.contains("checkmark") && !before.contains($0.label.components(separatedBy: ",").first ?? "~") }
+        guard let target else { app.typeKey(.escape, modifierFlags: []); throw XCTSkip("blocked: no other resolver in the menu-bar panel") }
+        target.click()
+        XCTAssertTrue(el("reportSheet").waitForExistence(timeout: 10), "the preview opens")
+        var during: [String: String] = [:]
+        for id in sectionIDs where el("report.section.\(id)").exists { during[id] = text(el("report.section.\(id)")) }
+        XCTAssertEqual(during["resolver"], before, "the report describes the resolver at the moment Export was pressed")
+        el("report.save").click()
+        XCTAssertTrue(waitFor("report.outcome") { $0.hasPrefix("Saved as") }, text(el("report.outcome")))
+        let saved = try String(contentsOf: dir.appendingPathComponent("DNS Resolver diagnostic report.txt"), encoding: .utf8)
+        for (id, body) in during { XCTAssertTrue(saved.contains(body), "the file holds section \(id) exactly as previewed") }
+        for p in planted { XCTAssertFalse(saved.contains(p), "\(p) is not in the file") }
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(el("reportSheet").waitForNonExistence(timeout: 3))
+
+        let after = openReport(timeout: 8)["resolver"] ?? ""
+        XCTAssertNotEqual(after, before, "the switch happened: a report made now shows the new resolver")
+    }
+
+    /// The system is asked for Light appearance; the app keeps its own dark appearance (the window sets a dark colour scheme), so the
+    /// preview is checked as it shows there.
+    func testCancelledAndFailedSavesInNativeModeWithTheSystemSetToLight() throws {
+        launch(export: "cancel", engine: "native", light: true)
+        let sections = openReport()
+        XCTAssertTrue(sections["engine"]?.contains("Native") == true, sections["engine"] ?? "")
+        XCTAssertTrue(sections["traffic"]?.contains("Native engine") == true, sections["traffic"] ?? "")
+        shot("report-native-light")
+        app.typeKey(.return, modifierFlags: [])
+        XCTAssertTrue(waitFor("report.outcome") { $0 == "Not saved." }, "Return saves; a cancelled save writes nothing")
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(el("reportSheet").waitForNonExistence(timeout: 3))
+
+        launch(export: "fail")
+        _ = openReport()
+        el("report.save").click()
+        XCTAssertTrue(waitFor("report.outcome") { $0.hasPrefix("Could not save:") && $0.hasSuffix("Nothing was left behind.") }, text(el("report.outcome")))
+        XCTAssertEqual(text(el("report.cancel")), "Cancel")
+        el("report.cancel").click()
+        XCTAssertTrue(el("reportSheet").waitForNonExistence(timeout: 3))
+    }
+}
+
+/// Build 79 freeze: keyboard navigation over the Phase 6 controls. Full keyboard access (Tab reaching buttons, pop-ups and check boxes)
+/// is a system setting, off on this Mac and not changed here. This test asks for it for its own launch only, through the argument
+/// domain (-AppleKeyboardUIMode 2), which is not documented; if Tab then reaches no button, the setting did not take and the test is
+/// skipped as blocked, never passed.
+@MainActor final class Phase6KeyboardTests: XCTestCase {
+    private var app: XCUIApplication!
+    private var folder: URL?
+    override func tearDown() {
+        app?.terminate()
+        if let folder { try? FileManager.default.removeItem(at: folder) }
+    }
+    private func el(_ id: String) -> XCUIElement { app.descendants(matching: .any)[id].firstMatch }
+    private func text(_ e: XCUIElement) -> String { e.label.isEmpty ? (e.value as? String ?? "") : e.label }
+    private func focusedID() -> String {
+        let f = app.descendants(matching: .any).matching(NSPredicate(format: "hasKeyboardFocus == true")).allElementsBoundByIndex
+        return f.last?.identifier ?? ""
+    }
+    /// Presses Tab until `id` has focus (at most `limit` presses); returns every identifier that took focus on the way.
+    @discardableResult private func tab(to id: String, limit: Int = 60, seen: inout [String]) -> Bool {
+        for _ in 0..<limit {
+            app.typeKey(.tab, modifierFlags: [])
+            let f = focusedID()
+            if !f.isEmpty, seen.last != f { seen.append(f) }
+            if f == id { return true }
+        }
+        return false
+    }
+
+    func testEveryPhase6ControlIsReachableAndUsableFromTheKeyboard() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("report-kb-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        folder = dir
+        app = testBuildApp()
+        app.launchEnvironment["DNSRESOLVER_MOCK"] = "1"
+        app.launchEnvironment["DNSRESOLVER_RESET_SIMULATED"] = "1"
+        app.launchEnvironment["DNSRESOLVER_WINDOW_SCREEN"] = "primary"
+        app.launchEnvironment["DNSRESOLVER_MOCK_TRAFFIC"] = "ready"
+        app.launchEnvironment["DNSRESOLVER_MOCK_LOOKUP"] = "1"
+        app.launchEnvironment["DNSRESOLVER_MOCK_INSPECTION"] = "steady"
+        app.launchEnvironment["DNSRESOLVER_MOCK_REPORT"] = "planted"
+        app.launchEnvironment["DNSRESOLVER_MOCK_EXPORT"] = dir.path
+        app.launchArguments += ["-ApplePersistenceIgnoreState", "YES", "-AppleKeyboardUIMode", "2"]
+        app.launch(); app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        waitForMainWindow(app)
+        let apply = app.buttons["applyButton"]
+        XCTAssertTrue(apply.waitForExistence(timeout: 5)); apply.click()
+        XCTAssertTrue(app.buttons["restoreButton"].waitForExistence(timeout: 5))
+        el("nav.Diagnostics").click()
+        XCTAssertTrue(el("inspectionCard").waitForExistence(timeout: 5))
+
+        // Probe: does Tab reach buttons in this launch?
+        var seen: [String] = []
+        let reachedExport = tab(to: "report.export", seen: &seen)
+        let buttons = Set(["report.export", "runCheck", "runBenchmark", "lookup.run", "inspection.start"])
+        guard reachedExport || !buttons.isDisjoint(with: seen) else {
+            throw XCTSkip("Full keyboard access did not take for this launch (Tab reached only: \(seen)); keyboard navigation not tested")
+        }
+        XCTAssertTrue(reachedExport, "Tab reaches Export diagnostic report: \(seen)")
+
+        // Forward from the export button: the lookup tool's field, then (with a name typed, so Look up is enabled: macOS leaves a
+        // disabled button out of the key loop) type, Fresh answer and Look up, then inspection Start.
+        seen = []
+        XCTAssertTrue(tab(to: "lookup.name", seen: &seen), "Tab reaches lookup.name, in order: \(seen)")
+        app.typeText("example.com")
+        XCTAssertEqual(el("lookup.name").value as? String, "example.com", "the name is typed into the focused field")
+        XCTAssertTrue(el("lookup.run").isEnabled, "Look up is enabled once a name is typed")
+        for id in ["lookup.type", "lookup.fresh", "lookup.run", "inspection.start"] {
+            XCTAssertTrue(tab(to: id, seen: &seen), "Tab reaches \(id), in order: \(seen)")
+        }
+        // Space starts the capture; its controls join the order.
+        app.typeKey(.space, modifierFlags: [])
+        XCTAssertTrue(el("inspection.stop").waitForExistence(timeout: 5), "Space on Start starts the capture")
+        seen = []
+        for id in ["inspection.search", "inspection.filter", "inspection.clear", "inspection.stop"] {
+            XCTAssertTrue(tab(to: id, seen: &seen), "Tab reaches \(id): \(seen)")
+        }
+        app.typeKey(.space, modifierFlags: [])
+        XCTAssertTrue(el("inspection.start").waitForExistence(timeout: 5), "Space on Stop ends the capture")
+
+        // Shift-Tab goes back up to the export button; Space opens the preview; Tab reaches Save and Cancel inside it.
+        var back = 0
+        while focusedID() != "report.export", back < 80 { app.typeKey(.tab, modifierFlags: .shift); back += 1 }
+        XCTAssertEqual(focusedID(), "report.export", "Shift-Tab returns to Export")
+        app.typeKey(.space, modifierFlags: [])
+        XCTAssertTrue(el("reportSheet").waitForExistence(timeout: 5), "Space opens the preview")
+        seen = []
+        XCTAssertTrue(tab(to: "report.cancel", limit: 12, seen: &seen), "Tab reaches Cancel in the sheet: \(seen)")
+        XCTAssertTrue(tab(to: "report.save", limit: 12, seen: &seen), "Tab reaches Save in the sheet: \(seen)")
+        XCTAssertFalse(seen.contains { $0.hasPrefix("lookup.") || $0.hasPrefix("inspection.") }, "focus stays in the sheet: \(seen)")
+        app.typeKey(.return, modifierFlags: [])
+        let deadline = Date().addingTimeInterval(8)
+        while !text(el("report.outcome")).hasPrefix("Saved as"), Date() < deadline { usleep(100_000) }
+        XCTAssertTrue(text(el("report.outcome")).hasPrefix("Saved as"), "Return saves")
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(el("reportSheet").waitForNonExistence(timeout: 3), "Escape closes")
+    }
+}
+
+
+/// Simulated tests reach only the test build: it runs under its own identifier, simulated, from the build folder, and the installed
+/// app (when it is running) is neither launched nor quit by them.
+@MainActor final class IsolationTests: XCTestCase {
+    private func installedPIDs() -> Set<pid_t> {
+        Set(NSRunningApplication.runningApplications(withBundleIdentifier: installedBundleID).map(\.processIdentifier))
+    }
+
+    func testSimulatedRunsDriveOnlyTheTestBuild() {
+        let before = installedPIDs()
+        let app = testBuildApp()
+        app.launchEnvironment["DNSRESOLVER_MOCK"] = "1"
+        app.launchEnvironment["DNSRESOLVER_RESET_SIMULATED"] = "1"
+        app.launchEnvironment["DNSRESOLVER_WINDOW_SCREEN"] = "primary"
+        app.launchArguments += ["-ApplePersistenceIgnoreState", "YES"]
+        app.launch()
+        waitForMainWindow(app)
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: testBundleID)
+        XCTAssertEqual(running.count, 1, "one test build running")
+        XCTAssertEqual(running.first?.bundleURL?.resolvingSymlinksInPath().path, testBuildURL.resolvingSymlinksInPath().path)
+        XCTAssertTrue(app.descendants(matching: .any)["simulationBanner"].firstMatch.waitForExistence(timeout: 5), "the test build simulates")
+        XCTAssertEqual(installedPIDs(), before, "the installed app was not launched or quit")
+        app.terminate()
+        XCTAssertEqual(installedPIDs(), before, "the installed app was not launched or quit")
+    }
+
+    private func launchSimulated(_ extra: [String: String] = [:]) -> XCUIApplication {
+        let app = testBuildApp()
+        app.launchEnvironment["DNSRESOLVER_MOCK"] = "1"
+        app.launchEnvironment["DNSRESOLVER_RESET_SIMULATED"] = "1"
+        app.launchEnvironment["DNSRESOLVER_WINDOW_SCREEN"] = "primary"
+        for (k, v) in extra { app.launchEnvironment[k] = v }
+        app.launchArguments += ["-ApplePersistenceIgnoreState", "YES"]
+        app.launch()
+        waitForMainWindow(app)
+        return app
+    }
+
+    /// 7F: a test build never registers a login item. The switch is off and cannot be turned on, and says why.
+    func testTestBuildNeverOpensAtLogin() {
+        let app = launchSimulated()
+        defer { app.terminate() }
+        app.descendants(matching: .any)["nav.Settings"].firstMatch.click()
+        let toggle = app.descendants(matching: .any)["launchAtLogin"].firstMatch
+        XCTAssertTrue(toggle.waitForExistence(timeout: 5))
+        XCTAssertFalse(toggle.isEnabled, "the switch cannot be used in a test build")
+        XCTAssertEqual(toggle.value as? Int ?? (toggle.value as? NSNumber)?.intValue, 0, "and shows off")
+        XCTAssertTrue(app.staticTexts["Test build: it never opens at login and leaves the installed app's setting alone."].exists)
+    }
+
+    /// 7F: without the lookup fixture, Lookup in a test build (always simulated) never builds a control client: it says it is not
+    /// available. (The client itself also refuses to connect in a test build; Phase7TestIdentityTests checks that.)
+    func testLookupInATestBuildDoesNotReachTheInstalledExtension() {
+        let app = launchSimulated()
+        defer { app.terminate() }
+        func el(_ id: String) -> XCUIElement { app.descendants(matching: .any)[id].firstMatch }
+        XCTAssertTrue(app.buttons["applyButton"].waitForExistence(timeout: 5)); app.buttons["applyButton"].click()
+        XCTAssertTrue(app.buttons["restoreButton"].waitForExistence(timeout: 5))
+        el("nav.Diagnostics").click()
+        let why = el("lookup.unavailable")
+        XCTAssertTrue(why.waitForExistence(timeout: 5))
+        let text = why.label.isEmpty ? (why.value as? String ?? "") : why.label
+        XCTAssertEqual(text, "Not available in a simulated session.")
+        XCTAssertFalse(el("lookup.run").exists, "nothing to press")
+    }
 }

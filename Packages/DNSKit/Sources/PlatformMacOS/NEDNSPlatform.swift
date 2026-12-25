@@ -87,6 +87,7 @@ public final class NEDNSPlatform: DNSPlatform {
     public func changeNotifications() -> AsyncStream<Void> { events.stream() }
 
     private func requireEntitlement() throws {
+        guard AppIdentity.isProductionBuild else { throw DNSPlatformError.failed(AppIdentity.testBuildRefusal) }
         guard Self.hasEntitlement else { throw DNSPlatformError.entitlementMissing }
     }
 

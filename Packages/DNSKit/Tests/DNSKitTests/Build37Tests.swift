@@ -647,7 +647,8 @@ import DNSProviders
         let rt = runtime(["Good": good, "Dead": dead], dir: dir)
         let ok = await rt.applyForwarders(try JSONEncoder().encode([ConditionalForwarder(domain: "Corp.Example", resolver: cfg("Good"))]))
         #expect(ok.applied && ok.domains == ["corp.example"] && good.asked == ["corp.example"], "verified with a query for the domain itself")
-        #expect(ProxyStore(directory: dir).loadForwarders().map(\.domain) == ["Corp.Example"], "kept for the next start")
+        // P4-R03: the copy is written by the commit, from the routes it put in force (the name as routed), not the list as it arrived.
+        #expect(ProxyStore(directory: dir).loadForwarders().map(\.domain) == ["corp.example"], "kept for the next start")
         let mixed = await rt.applyForwarders(try JSONEncoder().encode([ConditionalForwarder(domain: "a.example", resolver: cfg("Good")),
                                                                          ConditionalForwarder(domain: "b.example", resolver: cfg("Dead"))]))
         #expect(!mixed.applied && mixed.error != nil)

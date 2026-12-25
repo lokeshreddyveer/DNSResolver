@@ -107,14 +107,29 @@ public extension Color {
 public struct GlassCard: ViewModifier {
     public var padding: CGFloat
     public func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Metrics.cardRadius, style: .continuous)
         content
             .padding(padding)
-            .background(.ultraThinMaterial.opacity(0.55), in: RoundedRectangle(cornerRadius: Metrics.cardRadius, style: .continuous))
-            .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: Metrics.cardRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: Metrics.cardRadius, style: .continuous)
-                    .strokeBorder(LinearGradient(colors: [.white.opacity(0.22), .white.opacity(0.04)], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8)
-            )
+            .background(.ultraThinMaterial.opacity(0.55), in: shape)
+            .background(Color.white.opacity(0.03), in: shape)
+            .overlay { GradientEdge(shape, gradient: Gradient(colors: [.white.opacity(0.22), .white.opacity(0.04)]), startPoint: .topLeading, endPoint: .bottomTrailing, lineWidth: 0.8) }
+    }
+}
+
+/// A hairline edge lit by a gradient. Phase 7 Batch 7E: the gradient is masked by a plain stroke instead of being the stroke's own
+/// style. Stroking a shape with a gradient made SwiftUI paint the whole shape into a bitmap of its own (3–11 MB for each card, about
+/// 40 MB on Settings, even with the window hidden); a plain stroke as the mask stays vector work for the render server. Same colours,
+/// same geometry. Decorative: it takes no clicks and is not read by VoiceOver.
+public struct GradientEdge<S: InsettableShape>: View {
+    let shape: S, gradient: Gradient, startPoint: UnitPoint, endPoint: UnitPoint, lineWidth: CGFloat
+    public init(_ shape: S, gradient: Gradient, startPoint: UnitPoint, endPoint: UnitPoint, lineWidth: CGFloat) {
+        self.shape = shape; self.gradient = gradient; self.startPoint = startPoint; self.endPoint = endPoint; self.lineWidth = lineWidth
+    }
+    public var body: some View {
+        LinearGradient(gradient: gradient, startPoint: startPoint, endPoint: endPoint)
+            .mask(shape.strokeBorder(Color.white, lineWidth: lineWidth))
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 }
 
@@ -309,18 +324,36 @@ public struct IconButton: View {
 public struct CopyButton: View {
     public let label: String
     public let text: () -> String
+    private let preparing: (@MainActor () -> @Sendable () -> String)?
     @State private var done = false
-    public init(_ label: String = "Copy", text: @escaping () -> String) { self.label = label; self.text = text }
+    @State private var making = false
+    public init(_ label: String = "Copy", text: @escaping () -> String) { self.label = label; self.text = text; preparing = nil }
+    /// For text that takes a while to make: `preparing` runs on the press and returns the work, which runs off the main thread; the
+    /// result is copied when it is ready. A press while it is being made does nothing.
+    public init(_ label: String = "Copy", preparing: @escaping @MainActor () -> @Sendable () -> String) {
+        self.label = label; text = { "" }; self.preparing = preparing
+    }
     public var body: some View {
         IconButton(done ? "checkmark" : "doc.on.doc", label: done ? "Copied" : label, tone: done ? .good : nil) {
-            #if canImport(AppKit)
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text(), forType: .string)
-            #endif
-            done = true
-            Task { try? await Task.sleep(for: .seconds(1.4)); done = false }
+            guard let preparing else { copy(text()); return }
+            guard !making else { return }
+            making = true
+            let work = preparing()
+            Task {
+                let made = await Task.detached(priority: .userInitiated) { work() }.value
+                making = false
+                copy(made)
+            }
         }
         .accessibilityLabel(label)
+    }
+    private func copy(_ s: String) {
+        #if canImport(AppKit)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(s, forType: .string)
+        #endif
+        done = true
+        Task { try? await Task.sleep(for: .seconds(1.4)); done = false }
     }
 }
 

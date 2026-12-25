@@ -30,7 +30,7 @@ import Testing
 
     @Test func startWithARejectedSavedResolverComesUpFailClosedInsteadOfAborting() async {
         let rt = runtime()
-        let outcome = rt.start(options: legacyDNSCrypt().providerConfiguration)
+        let outcome = rt.start(options: legacyDNSCrypt().legacyProviderConfiguration)
         guard case .failClosed(let rejected, let reason) = outcome else { Issue.record("\(outcome)"); return }
         #expect(rejected?.transport == .dnscrypt && reason.contains("DNSCrypt"))
         #expect(await rcode(rt) == 2)                       // SERVFAIL: nothing is forwarded anywhere
@@ -49,25 +49,25 @@ import Testing
         let st = store()
         try st.saveUpstream(legacyDNSCrypt())              // e.g. written by an old build
         let rt = runtime(st)
-        guard case .failClosed = rt.start(options: legacyDNSCrypt().providerConfiguration) else { Issue.record("started a refused resolver"); return }
+        guard case .failClosed = rt.start(options: legacyDNSCrypt().legacyProviderConfiguration) else { Issue.record("started a refused resolver"); return }
     }
 
     @Test func aValidSavedResolverStillStartsNormally() {
         let rt = runtime()
-        #expect(rt.start(options: good().providerConfiguration) == .resolver(good()))
+        #expect(rt.start(options: good().legacyProviderConfiguration) == .resolver(good()))
     }
 
     @Test func aRejectedOptionFallsBackToTheLastVerifiedResolverNotToAnythingElse() throws {
         let st = store(); try st.saveUpstream(good())
         let rt = runtime(st)
-        #expect(rt.start(options: legacyDNSCrypt().providerConfiguration) == .resolver(good()))
+        #expect(rt.start(options: legacyDNSCrypt().legacyProviderConfiguration) == .resolver(good()))
     }
 
     // MARK: recovery without XPC being needed first, and with it
 
     @Test func failClosedProxyAcceptsAMigrationOverTheControlChannel() async throws {
         let rt = runtime()
-        _ = rt.start(options: legacyDNSCrypt().providerConfiguration)
+        _ = rt.start(options: legacyDNSCrypt().legacyProviderConfiguration)
         let ack = await rt.switchResolver(try JSONEncoder().encode(good()), generation: 42)
         #expect(ack.isApplied)
         #expect(await rcode(rt) == 0)
@@ -77,7 +77,7 @@ import Testing
 
     @Test func aFailedMigrationLeavesTheProxyFailClosedNotOpen() async throws {
         let rt = ProxyRuntime(store: store(), makeUpstream: { _ in AtomicSwitchTests.Tagged(1, works: false) }, verificationTimeout: .milliseconds(200), extensionBuild: "t")
-        _ = rt.start(options: legacyDNSCrypt().providerConfiguration)
+        _ = rt.start(options: legacyDNSCrypt().legacyProviderConfiguration)
         let ack = await rt.switchResolver(try JSONEncoder().encode(good()), generation: 7)
         #expect(ack.outcome == .failedVerification)
         #expect(await rcode(rt) == 2)
@@ -109,12 +109,12 @@ import Testing
     @Test func inspectTellsNothingValidAndRejectedApart() {
         #expect(DNSProxyConfiguration.inspect(providerConfiguration: nil) == .none)
         #expect(DNSProxyConfiguration.inspect(providerConfiguration: [:]) == .none)
-        #expect(DNSProxyConfiguration.inspect(providerConfiguration: good().providerConfiguration) == .valid(good()))
-        if case .rejected(let c) = DNSProxyConfiguration.inspect(providerConfiguration: legacyDNSCrypt().providerConfiguration) { #expect(c.transport == .dnscrypt) }
+        #expect(DNSProxyConfiguration.inspect(providerConfiguration: good().legacyProviderConfiguration) == .valid(good()))
+        if case .rejected(let c) = DNSProxyConfiguration.inspect(providerConfiguration: legacyDNSCrypt().legacyProviderConfiguration) { #expect(c.transport == .dnscrypt) }
         else { Issue.record("legacy not reported as rejected") }
         var plain = DNSProxyConfiguration(displayName: "p", serverName: "", addresses: ["9.9.9.9"], port: 53, transport: .cleartext)
         plain.profileID = "x.y.cleartext"
-        if case .rejected = DNSProxyConfiguration.inspect(providerConfiguration: plain.providerConfiguration) {} else { Issue.record("plain DNS not rejected") }
+        if case .rejected = DNSProxyConfiguration.inspect(providerConfiguration: plain.legacyProviderConfiguration) {} else { Issue.record("plain DNS not rejected") }
     }
 
     // MARK: migration choices (offered, never applied)

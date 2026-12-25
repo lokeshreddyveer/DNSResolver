@@ -217,10 +217,17 @@ private let corpName = "wiki.corp.example"
     }
 
     @Test func routeIdentityComparesTheForwarderItself() {
+        // Phase 4: a route's identity is its route ID, kept while the route and its resolver stay the same and new otherwise.
         let x = HeldUpstream(1), y = HeldUpstream(1)
-        #expect(DNSFilterPipeline.sameRoute(.forward(x, domain: "corp.example"), .forward(x, domain: "corp.example")))
-        #expect(!DNSFilterPipeline.sameRoute(.forward(x, domain: "corp.example"), .forward(y, domain: "corp.example")), "a replaced forwarder is another route")
-        #expect(!DNSFilterPipeline.sameRoute(.forward(x, domain: "corp.example"), .publicResolver))
+        func forward(_ routes: CompiledRoutes) -> PrivateRoute {
+            RouteResolver.route(Array("host.corp.example".utf8), routes: routes, discovered: PrivateDomainPolicy().index, now: .now)
+        }
+        let withX = RouteCompiler.compile(forwarders: [("corp.example", x, "X")], previous: .empty).routes
+        let againX = RouteCompiler.compile(forwarders: [("corp.example", x, "X")], previous: withX).routes
+        let withY = RouteCompiler.compile(forwarders: [("corp.example", y, "X")], previous: againX).routes
+        #expect(DNSFilterPipeline.sameRoute(forward(withX), forward(againX)))
+        #expect(!DNSFilterPipeline.sameRoute(forward(againX), forward(withY)), "a replaced forwarder is another route")
+        #expect(!DNSFilterPipeline.sameRoute(forward(withX), .publicResolver))
         #expect(DNSFilterPipeline.sameRoute(.publicResolver, .publicResolver))
     }
 }
@@ -303,6 +310,14 @@ private func signedQuery(_ name: String, id: UInt16, sigType: UInt16) -> Data {
 
 // MARK: A45-03: damaged policy persistence
 
+/// One compiled blob per rule text, for the lifetime of one test.
+final class BlobMemo: @unchecked Sendable {
+    private let lock = NSLock(); private var made: [String: Data] = [:]
+    func blob(_ rules: String, _ make: () -> Data) -> Data {
+        lock.withLock { if let b = made[rules] { return b }; let b = make(); made[rules] = b; return b }
+    }
+}
+
 @Suite(.serialized) struct Build46PolicyPersistenceTests {
     func dir() -> URL {
         let d = FileManager.default.temporaryDirectory.appendingPathComponent("b46-\(UUID().uuidString)", isDirectory: true)
@@ -312,7 +327,11 @@ private func signedQuery(_ name: String, id: UInt16, sigType: UInt16) -> Data {
     func settings(_ enabled: Bool = true, _ mode: BlockMode = .nullAddress) -> Data {
         try! JSONEncoder().encode(FilterSettings.Runtime(enabled: enabled, blockMode: mode, cacheEnabled: true))
     }
-    func blob(_ rules: String) -> Data { FilterBlob.encode(compiled(rules)) }
+    /// Each rule text is compiled once per test. These tests check that the filter published is the one held, saved and restored
+    /// (a round trip); a second compilation of the same text records a new creation time (whole seconds), so comparing against a
+    /// fresh compilation failed whenever a second boundary fell between the two (about 1 run in 40).
+    private let blobs = BlobMemo()
+    func blob(_ rules: String) -> Data { blobs.blob(rules) { FilterBlob.encode(compiled(rules)) } }
     func runtime(_ d: URL, writer: (@Sendable (Data, URL) throws -> Void)? = nil) -> ProxyRuntime {
         ProxyRuntime(store: ProxyStore(directory: d, writer: writer), extensionBuild: "t")
     }

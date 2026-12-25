@@ -139,20 +139,44 @@ public enum DNSWire {
         return rp
     }
 
-    /// The record data of the common types is exactly the shape its type defines (RFC 1035 §3.3-3.4, RFC 3596). Other types are opaque.
+    /// The record data of the common types is exactly the shape its type defines (RFC 1035 §3.3-3.4, RFC 3596; Phase 5 Batch D: SRV
+    /// RFC 2782, TXT and SPF RFC 1035 §3.3.14, DNAME RFC 6672, SVCB and HTTPS RFC 9460). Other types are opaque. Only structure is
+    /// checked: values are never rewritten, and a name its standard says must not be compressed is still accepted when it is.
     static func rdataIsSound(_ b: [UInt8], _ rec: Record) -> Bool {
         let start = rec.rdataOffset, end = rec.rdataOffset + rec.rdataLength
         func nameEnds(at i: Int) -> Int? { name(b, at: i).flatMap { $0.next <= end ? $0.next : nil } }
         switch rec.type {
         case 1: return rec.rdataLength == 4
         case 28: return rec.rdataLength == 16
-        case 2, 5, 12: return nameEnds(at: start) == end
+        case 2, 5, 12, 39: return nameEnds(at: start) == end
         case 15: return rec.rdataLength >= 3 && nameEnds(at: start + 2) == end
         case 6:
             guard let a = nameEnds(at: start), let c = nameEnds(at: a) else { return false }
             return c + 20 == end
+        case 33: return rec.rdataLength >= 7 && nameEnds(at: start + 6) == end       // priority, weight, port, target
+        case 16, 99:
+            // Character strings, each a length byte and that many bytes, filling the data exactly. Empty data is left alone.
+            var i = start
+            while i < end { i += 1 + Int(b[i]) }
+            return i == end
+        case 64, 65:
+            guard rec.rdataLength >= 3, let t = nameEnds(at: start + 2) else { return false }
+            return svcParamsAreSound(b, from: t, to: end)
         default: return true
         }
+    }
+
+    /// RFC 9460 §2.2: SvcParams are key, length, value, every value inside the record, with keys strictly increasing. Only this framing
+    /// is checked here; what a value means (an address hint, an ALPN list, ECH, any key this app does not know) is left to whoever reads
+    /// it: the response stage reads the address hints when rules need them and blocks a record it cannot read (Phase 1), and the app
+    /// that asked reads the rest. An AliasMode record (priority 0) is held to the same framing.
+    static func svcParamsAreSound(_ b: [UInt8], from start: Int, to end: Int) -> Bool {
+        var i = start, previous = -1
+        while i < end {
+            guard i + 4 <= end, let key = u16(b, i), let len = u16(b, i + 2), i + 4 + len <= end, key > previous else { return false }
+            previous = key; i += 4 + len
+        }
+        return true
     }
 
     /// What a reply to `query` is, by the one set of rules every caller uses (switch probe, forwarding, diagnostics, live matrix).
@@ -244,6 +268,17 @@ public enum DNSWire {
         out[opt.rdataOffset - 2] = UInt8(kept.count >> 8); out[opt.rdataOffset - 1] = UInt8(kept.count & 0xFF)
         return out
     }
+
+    /// Batch B: lowers every record TTL above `limit` to `limit` (an answer allowed or routed by a temporary exception is kept no
+    /// longer than the exception lasts), leaving OPT untouched. TTLs at or below it are unchanged.
+    public static func capTTLs(_ b: inout [UInt8], _ p: Parsed, to limit: UInt32) {
+        for r in p.records where r.type != 41 && r.ttl > limit && r.ttlOffset + 4 <= b.count {
+            b[r.ttlOffset] = UInt8(limit >> 24); b[r.ttlOffset + 1] = UInt8((limit >> 16) & 0xFF)
+            b[r.ttlOffset + 2] = UInt8((limit >> 8) & 0xFF); b[r.ttlOffset + 3] = UInt8(limit & 0xFF)
+        }
+    }
+    /// A message signed as a whole (TSIG, RFC 8945; SIG(0), RFC 2931): its last record, in the additional section. Never modified.
+    public static func isTransactionSigned(_ p: Parsed) -> Bool { p.records.last.map { ($0.type == 250 || $0.type == 24) && $0.section == 2 } ?? false }
 
     /// Lowers every record TTL by `elapsed` seconds (never to zero), leaving OPT untouched.
     public static func decrementTTLs(_ b: inout [UInt8], _ p: Parsed, by elapsed: UInt32) {

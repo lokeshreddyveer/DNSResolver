@@ -2,10 +2,13 @@ import DNSCore
 import DNSDiagnostics
 import DNSProviders
 import DesignSystem
+import PlatformMacOS
 import SwiftUI
 
 struct OverviewView: View {
     @Environment(AppModel.self) private var model
+    /// Phase 7 Batch 7B: whether this screen's window can be seen (closed, minimised, hidden, on another Space or covered: false).
+    @State private var windowVisible = true
 
     var body: some View {
         let p = model.presentation
@@ -18,8 +21,12 @@ struct OverviewView: View {
         .frame(maxWidth: 940)
         .padding(.horizontal, 32).padding(.vertical, 16)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: model.proxyActive) {      // only while this screen is visible; one small XPC call every few seconds
-            while !Task.isCancelled && model.proxyActive {
+        .background(WindowVisibilityReader(visible: $windowVisible))
+        // Phase 7 Batch 7B: one small XPC call every few seconds, only while this screen shows in a window someone can see. Becoming
+        // visible again refreshes at once (a new task replaces the old one: never two). Work that must finish without a visible
+        // window is done by the model itself (AppModel.settleUntilDone).
+        .task(id: model.proxyActive && windowVisible) {
+            while !Task.isCancelled && model.proxyActive && windowVisible {
                 await model.refreshProxyReport()
                 try? await Task.sleep(for: .seconds(5))
             }
@@ -44,6 +51,7 @@ struct OverviewView: View {
             }
 
             truthLine
+            capabilityNotice
             if model.repairAvailable {
                 Button("Restart the DNS proxy") { Task { await model.repairProxy() } }
                     .buttonStyle(QuietButtonStyle()).disabled(model.isWorking)
@@ -107,6 +115,29 @@ struct OverviewView: View {
         case .unverified: return "Unverified"
         case .degraded: return "Degraded"
         default: return p.title
+        }
+    }
+
+    /// Batch D: what the owner configured that does not apply now: not with this engine, or limited by a fault (a resolver unavailable,
+    /// so its names are refused, or routes the extension could not restore). The intended order of precedence (a more specific route,
+    /// a private network or VPN domain deciding) is in force and not a warning. Waiting states are left to the truth line; Settings ›
+    /// What applies now has every row and the names.
+    @ViewBuilder private var capabilityNotice: some View {
+        let rows = model.capabilities.filter { $0.id != "private" }
+        let off = rows.filter { if case .unavailable = $0.state { true } else { false } }.map { $0.title.lowercased() }
+        let held = rows.filter { if case .limited = $0.state { true } else { false } }.map { $0.title.lowercased() }
+        if !off.isEmpty || !held.isEmpty {
+            VStack(spacing: 4) {
+                if !off.isEmpty {
+                    Text(model.effectiveEngine == .native ? "Not applied with the Native engine: \(off.joined(separator: ", "))."
+                                                          : "Not available in this build: \(off.joined(separator: ", ")).")
+                }
+                if !held.isEmpty { Text("Limited: \(held.joined(separator: ", ")). Not every name is answered as configured.") }
+                Button("Details") { model.section = .settings }.buttonStyle(.link).accessibilityIdentifier("capabilityDetails")
+            }
+            .font(.system(size: 12)).foregroundStyle(Tone.warn.color)
+            .multilineTextAlignment(.center).frame(maxWidth: 320)
+            .accessibilityElement(children: .contain).accessibilityIdentifier("capabilityNotice")
         }
     }
 

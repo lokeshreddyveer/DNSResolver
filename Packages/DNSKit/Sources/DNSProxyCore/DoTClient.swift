@@ -44,8 +44,9 @@ final class DoTConnection: @unchecked Sendable, PooledConnection {
     private let state = NSLock()
     private var cancelledFlag = false
     var isCancelled: Bool { state.withLock { cancelledFlag } }
-    /// True while the socket is in step with its requests (a reply that left bytes behind, or a cancel, ends it).
-    private(set) var reusable = true
+    /// True while the socket is in step with its requests (a cancel ends it). Read under the lock: an idle connection may be cancelled
+    /// from another pool's thread (`IdleConnections`).
+    var reusable: Bool { state.withLock { !cancelledFlag } }
     /// Test seam: reply bytes come from here instead of the socket.
     var testSource: (@Sendable () async throws -> Data)?
     /// Test seams: run inside the scheduled exchange just before the route check, and see what would have been written.
@@ -63,6 +64,7 @@ final class DoTConnection: @unchecked Sendable, PooledConnection {
     static func parameters(serverName: String, connectTimeout: Duration, anchorsForTesting: [SecCertificate]? = nil) -> NWParameters {
         let tls = NWProtocolTLS.Options()
         sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, serverName)
+        TLSPolicy.applyTCP(tls.securityProtocolOptions)
         #if DEBUG
         // Test builds only: validate against the given anchors instead of the system's, still as a full TLS server check for
         // `serverName` (chain, validity, name). Not compiled into a release build; production callers never pass anchors.
@@ -114,7 +116,7 @@ final class DoTConnection: @unchecked Sendable, PooledConnection {
         return body
     }
 
-    func cancel() { state.withLock { cancelledFlag = true }; reusable = false; conn.cancel() }
+    func cancel() { state.withLock { cancelledFlag = true }; conn.cancel() }
 
     private func send(_ data: Data) async throws {
         testWillSend?()
@@ -221,8 +223,9 @@ public actor DoTClient {
 
     /// Test seam: a private pacer and scripted connections in place of sockets, or a loopback resolver trusted through `anchors`.
     init(config: DNSProxyConfiguration, pacer: AdaptivePacer, open: (@Sendable () async throws -> DoTConnection)?,
-         pipelining: DoTPipelining? = nil, anchorsForTesting: [SecCertificate]? = nil) {
+         pipelining: DoTPipelining? = nil, anchorsForTesting: [SecCertificate]? = nil, idleConnections: IdleConnections = .shared) {
         self.config = config; self.pacer = pacer; openOverride = open
+        pool = ConnectionPool(capacity: DoTClient.maxIdle, maxAge: DoTClient.maxIdleAge, registry: idleConnections)
         planner = AddressPlanner(config.addresses)
         self.pipelining = pipelining; self.anchorsForTesting = anchorsForTesting
     }
@@ -236,7 +239,13 @@ public actor DoTClient {
         (await gate.activeCount, pool.count, pool.idleConnections.filter(\.isCancelled).count)
     }
 
+    /// Phase 5 Batch D: every ordinary query is padded (RFC 7830, RFC 8467 §4.1) at the moment it is handed to the transport.
     public func query(_ message: Data, timeout: Duration = .seconds(5)) async throws -> Data {
+        let (padded, plan) = QueryPadding.pad(message)
+        return try QueryPadding.restore(try await exchangeQuery(padded, timeout: timeout), plan)
+    }
+
+    private func exchangeQuery(_ message: Data, timeout: Duration) async throws -> Data {
         var last: Error = DNSProxyError.noAddresses
         if closed { throw CancellationError() }
         // D36-05: the wait for a connection slot and the first pacing turn share one budget (the pacer's maxWait); a backlog is

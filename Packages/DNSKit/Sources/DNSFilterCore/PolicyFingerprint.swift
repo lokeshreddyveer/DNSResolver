@@ -1,4 +1,5 @@
 import CryptoKit
+import DNSCore
 import Foundation
 
 /// R4 (2026-12-13): an unchanged effective policy is not compiled or sent again.
@@ -117,9 +118,19 @@ public struct AppliedPolicyRecord: Codable, Equatable, Sendable {
         guard let d = BoundedFile.read(dir.appendingPathComponent(fileName), limit: 1_000_000) else { return nil }
         return try? JSONDecoder().decode(AppliedPolicyRecord.self, from: d)
     }
-    public func save(to dir: URL) throws { try JSONEncoder().encode(self).write(to: dir.appendingPathComponent(Self.fileName), options: .atomic) }
+    public func save(to dir: URL) throws { try PrivateFiles.write(JSONEncoder().encode(self), to: dir.appendingPathComponent(Self.fileName)) }
     /// Removed before any full publication is sent: if that one is applied but its acknowledgement is lost, no stale record survives.
     public static func clear(in dir: URL) { try? FileManager.default.removeItem(at: dir.appendingPathComponent(fileName)) }
+
+    /// Phase 7 Batch 7D: whether publishing `runtime` would change the settings the extension acknowledged last. Settings that name no
+    /// routes (`routing` nil: this launch has not compared routes with the extension yet) keep the routes in force there, so the
+    /// routes alone are no difference; anything else that differs is.
+    public func settingsDiffer(from runtime: FilterSettings.Runtime) -> Bool {
+        guard runtime.routing == nil else { return runtime != self.runtime }
+        var held = self.runtime
+        held.routing = nil
+        return held != runtime
+    }
 
     /// True only when the saved lists still compile to exactly this filter AND the extension provably still holds it: it reports a
     /// version at or after this filter's publication and not past anything this app has issued (a reinstalled or reset extension
@@ -145,7 +156,7 @@ public enum SavedList {
             try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
             return false
         }
-        try bytes.write(to: url, options: .atomic)
+        try PrivateFiles.write(bytes, to: url)
         return true
     }
 }

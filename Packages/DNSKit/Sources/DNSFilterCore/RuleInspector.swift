@@ -33,6 +33,9 @@ public struct RuleInspection: Codable, Sendable, Equatable {
     /// outcome then depends on what the resolver returns. Supplying answers tests that stage.
     public var responseDependent: Bool
     public var temporaryExceptionUntil: Date?
+    /// Batch B: the exception that allowed the name (its identity, and whether it is permanent). nil from an older extension.
+    public var exceptionID: String?
+    public var exceptionPermanent: Bool?
     public var filteringEnabled: Bool
     public var source: Source
     public var policyVersion: UInt64?
@@ -40,6 +43,8 @@ public struct RuleInspection: Codable, Sendable, Equatable {
     /// P2-A06: the ids of the policy's segments (rule groups, scheduled lists) that applied when the name was tested. The app names
     /// a rule's sources only among the parts of the policy that applied. nil from an older extension.
     public var activeSegments: [String]?
+    /// Phase 4: where the name would be sent. nil from an older extension, and for a preview built in the app.
+    public var route: RouteExplanation?
 
     public init(name: String, qtype: UInt16, decision: Decision, stage: Stage = .query, reason: String, decidingRule: RuleMatch? = nil, matches: [RuleMatch] = [],
                 rewrites: [String] = [], responseDependent: Bool = false, temporaryExceptionUntil: Date? = nil, filteringEnabled: Bool, source: Source,
@@ -47,6 +52,42 @@ public struct RuleInspection: Codable, Sendable, Equatable {
         self.name = name; self.qtype = qtype; self.decision = decision; self.stage = stage; self.reason = reason; self.decidingRule = decidingRule
         self.matches = matches; self.rewrites = rewrites; self.responseDependent = responseDependent; self.temporaryExceptionUntil = temporaryExceptionUntil
         self.filteringEnabled = filteringEnabled; self.source = source; self.policyVersion = policyVersion; self.policyDigest = policyDigest
+    }
+}
+
+/// Phase 4: the upstream route the tester found for a name. Decided by the same table real queries use; nothing is sent, so this
+/// is always a simulation, never a verified lookup.
+public struct RouteExplanation: Codable, Sendable, Equatable {
+    public enum Kind: String, Codable, Sendable {
+        /// The main resolver (no route, or a carve-out back to it).
+        case mainResolver
+        /// A private network's encrypted resolver.
+        case privateNetwork
+        /// Another encrypted resolver for an internet domain.
+        case publicRoute
+        /// Answered on this Mac (localhost, special-use names, private reverse zones).
+        case localZone
+        /// A domain a VPN or network declared private, with no encrypted resolver: refused, nothing is sent.
+        case privateWithoutResolver
+        /// A route whose resolver is missing: refused, nothing is sent elsewhere.
+        case unavailable
+    }
+    public enum Evaluation: String, Codable, Sendable { case simulated }
+    public var kind: Kind
+    /// The route's or zone's domain, when one matched.
+    public var matchedDomain: String?
+    /// The resolver's display name, when the name goes to a chosen resolver.
+    public var resolverName: String?
+    /// Rebinding protection does not apply to the answer (a route that accepts private addresses, or a local answer).
+    public var acceptsPrivateAddresses: Bool
+    public var evaluation: Evaluation
+    /// Batch B: the route belongs to an exception (its identity, and when it ends; nil when permanent).
+    public var fromException: Bool?
+    public var exceptionID: String?
+    public var exceptionUntil: Date?
+    public init(kind: Kind, matchedDomain: String? = nil, resolverName: String? = nil, acceptsPrivateAddresses: Bool = false, evaluation: Evaluation = .simulated) {
+        self.kind = kind; self.matchedDomain = matchedDomain; self.resolverName = resolverName
+        self.acceptsPrivateAddresses = acceptsPrivateAddresses; self.evaluation = evaluation
     }
 }
 
@@ -59,16 +100,19 @@ public enum RuleInspector {
     /// P1-A07: for a rewrite to an alias the chain is followed here, offline, as the DNS proxy follows it. `aliasGuard` says whether
     /// a built-in guard answers a name; `aliasRoute` explains a target that is answered or refused without a resolver (a locally
     /// served zone, a private domain with no encrypted resolver) and returns nil for one that is looked up. Without them (a preview
-    /// in the app) a target that no rule answers is described as looked up.
+    /// in the app) a target that no rule answers is described as looked up. `exceptionApplies` (the proxy's routing) is false for a name
+    /// inside a private network, where no exception applies (P4-ABC-03); without it every exception applies.
     public static func inspect(_ request: RuleInspectionRequest, filter: CompiledFilter, runtime: FilterSettings.Runtime, exceptions: RuntimeExceptions,
-                               exemptFromRebinding: Bool = false, now: Date = Date(), source: RuleInspection.Source,
-                               active: ActiveSegments = [], aliasGuard: (([UInt8]) -> Bool)? = nil,
+                               exemptFromRebinding: Bool = false, now: Date = Date(), clock: ExceptionClock? = nil, source: RuleInspection.Source,
+                               active: ActiveSegments = [], exceptionApplies: (([UInt8]) -> Bool)? = nil, aliasGuard: (([UInt8]) -> Bool)? = nil,
                                aliasRoute: (([UInt8]) -> String?)? = nil) -> RuleInspection {
         let qtype = request.qtype
         guard let name = DomainHash.normalize(request.name.trimmingCharacters(in: .whitespaces)) else {
             return RuleInspection(name: request.name, qtype: qtype, decision: .invalidName, reason: "Not a valid host name.", filteringEnabled: runtime.enabled, source: source)
         }
         let text = String(decoding: name, as: UTF8.self)
+        // Batch B: the exception clocks as the proxy read them for this test, or a reading at `now` (a preview in the app).
+        let reading: ExceptionClock = clock ?? { var c = ExceptionClock.now(); c.wall = now; return c }()
         func result(_ d: RuleInspection.Decision, _ reason: String, stage: RuleInspection.Stage = .query, rule: RuleMatch? = nil, rewrites: [String] = [],
                     dependent: Bool = false, until: Date? = nil, matches: [RuleMatch]) -> RuleInspection {
             var r = RuleInspection(name: text, qtype: qtype, decision: d, stage: stage, reason: reason, decidingRule: rule, matches: matches, rewrites: rewrites,
@@ -104,7 +148,7 @@ public enum RuleInspector {
                         }
                         return rewritten("Your rules answer \(shown(current)) too (\(l.map(\.text).joined(separator: ", "))), so the whole answer is made here; nothing is sent to the resolver.")
                     }
-                    if exceptions.temporaryException(for: current, now: now) != nil { break }
+                    if exceptions.local.match(current, at: reading) != nil, exceptionApplies?(current) ?? true { break }
                     if v == .blocked {
                         let tm = filter.explain(name: current, qtype: qtype, active: active).matches
                         return result(.blocked, "Rewritten to the alias \(path()), which a block rule covers, so the query is answered as blocked; nothing is sent to the resolver.",
@@ -135,10 +179,20 @@ public enum RuleInspector {
             let shown = IPNetwork(bytes: a, prefix: a.count * 8)?.text ?? "?"
             return result(.blocked, "\(reason) The answer \(shown) is a non-public address and rebinding protection is on, so the answer is replaced by “no data”.", stage: .response, matches: m)
         }
-        if let until = exceptions.temporaryException(for: name, now: now) {
-            if let r = rebindingResult(after: "A temporary exception allows this name.") { return r }
-            return result(.allowed, "A temporary exception allows this name until \(until.formatted(date: .omitted, time: .shortened)); it overrides every block rule.",
-                          dependent: rebindingOn && addresses.isEmpty, until: until, matches: m)
+        if let hit = exceptions.local.match(name, at: reading), exceptionApplies?(name) ?? true {
+            let r: RuleInspection
+            if let until = hit.end(at: reading) {
+                r = rebindingResult(after: "A temporary exception allows this name.")
+                    ?? result(.allowed, "A temporary exception allows this name until \(until.formatted(date: .omitted, time: .shortened)); it overrides every block rule.",
+                              dependent: rebindingOn && addresses.isEmpty, until: until, matches: m)
+            } else {
+                r = rebindingResult(after: "An exception allows this name.")
+                    ?? result(.allowed, "An exception allows this name until you remove it; it overrides every block rule.",
+                              dependent: rebindingOn && addresses.isEmpty, matches: m)
+            }
+            var out = r
+            out.exceptionID = hit.id; out.exceptionPermanent = hit.isPermanent
+            return out
         }
         switch e.verdict {
         case .allowed:

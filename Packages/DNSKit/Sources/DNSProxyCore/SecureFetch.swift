@@ -374,7 +374,7 @@ public final class EncryptedHTTPSTransport: ListTransport, @unchecked Sendable {
         let tls = NWProtocolTLS.Options()
         if !literal { sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, host) }
         sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "http/1.1")
-        sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv12)
+        TLSPolicy.applyTCP(tls.securityProtocolOptions)
         #if DEBUG
         let anchors = self.anchors
         #endif

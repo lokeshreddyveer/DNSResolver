@@ -1,3 +1,4 @@
+import DNSCore
 import Foundation
 
 /// What the owner's working filter was built from: how many rules each list contributed. A list that was in the filter now protecting
@@ -12,7 +13,7 @@ public struct LastGoodFilter: Codable, Equatable, Sendable {
         return v
     }
     public func save(to dir: URL) throws {
-        try JSONEncoder().encode(self).write(to: dir.appendingPathComponent("last-good.json"), options: .atomic)
+        try PrivateFiles.write(JSONEncoder().encode(self), to: dir.appendingPathComponent("last-good.json"))
     }
 }
 
@@ -32,7 +33,7 @@ public struct AppliedListCopies: Codable, Equatable, Sendable {
         guard let d = BoundedFile.read(dir.appendingPathComponent(fileName), limit: 1_000_000) else { return nil }
         return try? JSONDecoder().decode(AppliedListCopies.self, from: d)
     }
-    public func save(to dir: URL) throws { try JSONEncoder().encode(self).write(to: dir.appendingPathComponent(Self.fileName), options: .atomic) }
+    public func save(to dir: URL) throws { try PrivateFiles.write(JSONEncoder().encode(self), to: dir.appendingPathComponent(Self.fileName)) }
 
     /// What the extension holds for list `id`, for `ListHealth.Facts.appliedDigest`: nil (unknown) unless the extension reports this
     /// policy's version or a later one; then the copy's digest, or `.some(nil)` when that policy had no copy of the list.
@@ -64,15 +65,21 @@ public enum BoundedFile {
     public static func readOutcome(_ url: URL, limit: Int) -> Outcome {
         guard limit >= 0, let h = try? FileHandle(forReadingFrom: url) else { return .unreadable }
         defer { try? h.close() }
-        guard let d = try? h.read(upToCount: limit + 1) else { return .unreadable }
+        guard let d = read(h, upTo: limit + 1) else { return .unreadable }
         return d.count > limit ? .tooLarge : .data(d)
     }
     public static func read(_ url: URL, limit: Int) -> Data? {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path), let size = attrs[.size] as? Int, size <= limit,
               let h = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? h.close() }
-        guard let d = try? h.read(upToCount: limit + 1), d.count <= limit else { return nil }
+        guard let d = read(h, upTo: limit + 1), d.count <= limit else { return nil }
         return d
+    }
+    /// FileHandle hands its bytes back autoreleased, so without a pool of its own they outlive the caller's last use until the
+    /// thread's pool drains. The extension's start runs on a queue whose pool drained only when the app next talked to it: the
+    /// whole saved policy (about 11 MB) stayed alive for as long as the app was closed (Phase 7 Batch 7E).
+    private static func read(_ h: FileHandle, upTo count: Int) -> Data? {
+        autoreleasepool { try? h.read(upToCount: count) }
     }
 }
 
@@ -109,7 +116,7 @@ public final class PolicyPublisher: @unchecked Sendable {
     private func next(floor: UInt64?) -> UInt64 {
         lock.withLock {
             last = max(last, floor ?? 0) + 1
-            try? String(last).write(to: url, atomically: true, encoding: .utf8)
+            _ = try? PrivateFiles.write(Data(String(last).utf8), to: url)
             return last
         }
     }

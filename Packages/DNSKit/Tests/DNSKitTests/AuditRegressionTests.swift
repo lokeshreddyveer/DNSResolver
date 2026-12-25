@@ -24,7 +24,7 @@ struct AuditRegressionTests {
     }
 
     @Test func oneUnreadableProfileDoesNotHideTheOthers() throws {
-        let suite = UserDefaults(suiteName: "audit-\(UUID().uuidString)")!
+        let suite = UserDefaults(suiteName: TestPreferences.name("audit"))!
         let good = DNSProfile(name: "Good", endpoint: .dot("dns.example.net", bootstrap: ["192.0.2.1"]))
         let goodJSON = String(decoding: try JSONEncoder().encode(good), as: UTF8.self)
         let json = "{\"version\":1,\"profiles\":[\(goodJSON),{\"name\":\"Broken\",\"id\":\"x\",\"endpoint\":{\"transport\":\"future-protocol\"}}]}"

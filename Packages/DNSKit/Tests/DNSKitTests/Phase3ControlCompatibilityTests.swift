@@ -3,8 +3,9 @@ import Testing
 import DNSCore
 @testable import DNSProxyCore
 
-/// The control protocol version stays 5 through Phase 3 (owner approval, conditional on this): what the extension sends must decode
-/// in a Build 62 app, and what a Build 62 extension sends must decode in this app. Reports travel as JSON (`ProxyEngine`); the only
+/// The control protocol version stayed 5 through Phase 3 (owner approval, conditional on this): what the extension sends must decode
+/// in a Build 62 app, and what a Build 62 extension sends must decode in this app. Phase 4 Batch A raised it to 6 on purpose (domain
+/// routes: `verifyRoute`, `fetchRouting`); the handshake, refusal and upgrade checks for that are `Phase4ControlProtocolTests`. Reports travel as JSON (`ProxyEngine`); the only
 /// changed type is the transport snapshot inside `DNSProxyStats` and `QueryOutcomes`. `B62Snapshot` is Build 62's declaration,
 /// copied verbatim from `build/p3a/src-b62-snapshot` (synthesized Codable, as there).
 @Suite struct Phase3ControlCompatibilityTests {
@@ -32,7 +33,16 @@ import DNSCore
         return t
     }
 
-    @Test func theProtocolVersionIsUnchanged() { #expect(ProxyControl.protocolVersion == 5) }
+    /// Phase 3 added no control method: everything it changed travels inside existing replies (checked below). Since Build 62's 5 there
+    /// are exactly two raises, each for the methods named here: Phase 4's (routing) and Phase 6's (the lookup tool, Batch C, and query inspection, Batch D, in one raise). Another
+    /// raise must update this list and `Phase4ControlProtocolTests`.
+    @Test func theOnlyRaisesSincePhase3AreForRoutingAndTheLookupTool() {
+        let phase4Methods = [#selector(DNSProxyControlProtocol.verifyRoute(_:reply:)), #selector(DNSProxyControlProtocol.fetchRouting(reply:))]
+        let phase6Methods = [#selector(DNSProxyControlProtocol.lookup(_:reply:)), #selector(DNSProxyControlProtocol.cancelLookup(_:reply:)),
+                             #selector(DNSProxyControlProtocol.inspection(_:reply:))]
+        #expect(ProxyControl.protocolVersion == 5 + 2)
+        #expect((phase4Methods + phase6Methods).allSatisfy { ProxyRuntime.instancesRespond(to: $0) })
+    }
 
     @Test func aBuild62AppReadsThisExtensionsStats() throws {
         var s = DNSProxyStats(); s.total = 10; s.failed = 2; s.failedBy = [FailureCause.noIPv6Route: 2]; s.transport = Self.newSnapshot()
