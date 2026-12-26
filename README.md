@@ -30,6 +30,10 @@ rules, and it shows you exactly what it is doing. No account, no subscription, n
 The app is signed with a Developer ID and notarized by Apple. It needs macOS 15 or later and runs natively on Apple silicon and
 Intel Macs.
 
+DNS Resolver keeps itself up to date: it checks once a day and offers each new release, which is signed and verified before it
+is installed. Use **DNS Resolver → Check for Updates…** to check now, or **Settings → Updates** to change how it updates. Builds
+earlier than 0.1.0 (87) can't update themselves; download the latest release once.
+
 To stop using it, press **Restore system DNS** (Overview or the menu bar), quit the app and move it to the Trash.
 
 ## Features
@@ -71,8 +75,8 @@ To stop using it, press **Restore system DNS** (Overview or the menu bar), quit 
 ## Privacy
 
 DNS Resolver has no accounts, analytics or telemetry. Profiles, rules and settings stay on your Mac. Statistics live only in
-memory. The only network traffic it creates is DNS to the resolver you chose and blocklist downloads you turned on, both
-encrypted. Details: [privacy policy](https://reddyapps.app/apps/dns-resolver/privacy).
+memory. The network traffic it creates is DNS to the resolver you chose, blocklist downloads you turned on, and a daily update
+check that asks GitHub for the latest release and sends only the app's version. You can turn update checks off in Settings. Details: [privacy policy](https://reddyapps.app/apps/dns-resolver/privacy).
 
 ## Good to know
 
@@ -108,9 +112,9 @@ code-signing requirement in `Packages/DNSKit/Sources/DNSProxyCore/ProxyRuntime.s
 | `Scripts` | Versioning, signing, packaging and icon scripts |
 | `Documentation` | Protocols, filtering syntax, security notes and architecture decisions |
 
-Third-party code is limited to Apple's Swift packages: SwiftNIO, SwiftNIO HTTP/2, SwiftNIO Transport Services, Swift Atomics,
-Swift Collections and Swift System. Their licences, and that of the bundled Public Suffix List, are in
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Third-party code is limited to Apple's Swift packages (SwiftNIO, SwiftNIO HTTP/2, SwiftNIO Transport Services, Swift Atomics,
+Swift Collections and Swift System) and [Sparkle](https://sparkle-project.org) for app updates. Their licences, and that of the
+bundled Public Suffix List, are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Feedback and security
 

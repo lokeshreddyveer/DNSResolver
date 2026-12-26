@@ -4,6 +4,8 @@ import SwiftUI
 @main
 struct DNSResolverApp: App {
     @State private var model = AppModel()
+    // Created at launch so Sparkle's daily check is scheduled; inert in a test build.
+    private let updater = AppUpdater.shared
 
     init() { TechnicalTextInput.install() }
 
@@ -17,7 +19,10 @@ struct DNSResolverApp: App {
                 .preferredColorScheme(.dark)
         }
         .windowStyle(.hiddenTitleBar)
-        .commands { HelpCommands(model: model) }
+        .commands {
+            HelpCommands(model: model)
+            UpdateCommands(updater: updater)
+        }
         .windowResizability(.contentMinSize)
         .defaultLaunchBehavior(.presented)
         .restorationBehavior(.disabled)
@@ -38,6 +43,20 @@ private struct MenuBarLabel: View {
     var body: some View {
         let s = model.menuBarStatus
         Image(systemName: s.symbol).accessibilityLabel("DNS Resolver: \(s.title)")
+    }
+}
+
+/// DNS Resolver menu: Check for Updates… below About, in the shipped app only.
+private struct UpdateCommands: Commands {
+    let updater: AppUpdater
+
+    var body: some Commands {
+        CommandGroup(after: .appInfo) {
+            if updater.isAvailable {
+                Button("Check for Updates…") { updater.checkForUpdates() }
+                    .disabled(!updater.canCheck)
+            }
+        }
     }
 }
 

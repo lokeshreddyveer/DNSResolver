@@ -1,0 +1,28 @@
+<?xml version="1.0" standalone="yes"?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+    <channel>
+        <title>DNS Resolver</title>
+        <sparkle:bundleIdentifier>com.dnsresolver.app</sparkle:bundleIdentifier>
+        <item>
+            <title>0.1.0</title>
+            <pubDate>Sat, 26 Dec 2026 16:08:13 -0600</pubDate>
+            <link>https://reddyapps.app/apps/dns-resolver</link>
+            <sparkle:version>87</sparkle:version>
+            <sparkle:shortVersionString>0.1.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <description sparkle:format="markdown"><![CDATA[## DNS Resolver 0.1.0 (Build 87)
+
+- **Automatic updates.** DNS Resolver now checks for new releases once a day and installs them when you say so. Use
+  **DNS Resolver → Check for Updates…** to check now, or **Settings → Updates** to turn on automatic installation or turn checks off.
+- Every update is signed and verified before it is opened.
+- Settings → About shows the build next to the version.
+
+The DNS proxy extension is unchanged, so this update doesn't restart it. Your profiles and settings stay as they are.
+]]></description>
+            <enclosure url="https://github.com/lokeshreddyveer/DNSResolver/releases/download/build-87/DNS-Resolver-0.1.0-b87.dmg" length="19293871" type="application/octet-stream" sparkle:edSignature="JcW/F+vGSftsoxGU+SWo01sK8LJm/xgg8xWYHST3iu59EE0lgReoNeFSK44DLcJW9ZF0JgUM50GnKKNd39OHCQ=="/>
+        </item>
+    </channel>
+</rss><!-- sparkle-signatures:
+edSignature: MPPxT76v/hFbGdv4Pmb4YDYAe73tgP7MELV4Ya5EajGgtnJyyu2efNXHiw//xwINxEWdRImFiTQAmPe4BuU/AA==
+length: 1571
+-->

@@ -19,6 +19,10 @@ configs:
 packages:
   DNSKit:
     path: Packages/DNSKit
+  # Updates for the app only; never linked into the DNS proxy extension.
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    exactVersion: 2.11.1
 targets:
   DNSResolver:
     type: application
@@ -44,6 +48,7 @@ targets:
         product: DesignSystem
       - package: DNSKit
         product: PlatformMacOS
+      - package: Sparkle
       - target: DNSResolverProxy
         embed: true
         codeSign: false
@@ -53,10 +58,19 @@ targets:
         CFBundleDisplayName: DNS Resolver
         CFBundleIconFile: AppIcon
         CFBundleShortVersionString: "0.1.0"
-        CFBundleVersion: "85"
+        CFBundleVersion: "87"
         LSApplicationCategoryType: public.app-category.utilities
         LSMinimumSystemVersion: "15.0"
         NSHumanReadableCopyright: "Copyright © 2026 Reddy Apps. All rights reserved."
+        # Updates (Sparkle): a signed appcast in the public repository, EdDSA-signed archives verified before they are opened.
+        SUFeedURL: https://raw.githubusercontent.com/lokeshreddyveer/DNSResolver/main/appcast.xml
+        SUPublicEDKey: UxVsO/ThZPxbhAY1POtXTzz00mVD5S3lFfD/CuTQUVc=
+        SUEnableAutomaticChecks: true
+        SUScheduledCheckInterval: 86400
+        SUAllowsAutomaticUpdates: true
+        SUVerifyUpdateBeforeExtraction: true
+        SURequireSignedFeed: true
+        SURequireFeedBundleIdentifier: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.dnsresolver.app

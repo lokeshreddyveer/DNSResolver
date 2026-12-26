@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Signs the unsigned Production build with Developer ID: first the DNS proxy system extension, then the app.
+# Signs the unsigned Production build with Developer ID: first the DNS proxy system extension, then Sparkle, then the app.
 # Local test signing: TIMESTAMP=--timestamp=none. Release/notarization needs the default secure timestamp.
 # Usage: SIGN_IDENTITY=<sha1 or name> PROFILE=<app profile> PROXY_PROFILE=<extension profile> Scripts/sign-production.sh [App.app]
 set -euo pipefail
@@ -30,6 +30,15 @@ $head
 </dict></plist>
 PL
 codesign --force --options runtime ${TIMESTAMP:---timestamp} --entitlements "$TMP/ext.plist" --sign "$SIGN_IDENTITY" "$EXT"
+
+# Sparkle, embedded in the app only. The app is not sandboxed, so Sparkle's XPC services (for sandboxed apps) are left out; the
+# rest is signed inside-out with the app's identity and the hardened runtime, never with --deep (Sparkle's code-signing notes).
+SPK="$APP/Contents/Frameworks/Sparkle.framework"
+[[ -d "$SPK" ]] || { echo "missing Sparkle.framework at $SPK"; exit 1; }
+rm -rf "$SPK/XPCServices" "$SPK/Versions/B/XPCServices"
+for item in "$SPK/Versions/B/Autoupdate" "$SPK/Versions/B/Updater.app" "$SPK"; do
+  codesign --force --options runtime ${TIMESTAMP:---timestamp} --sign "$SIGN_IDENTITY" "$item"
+done
 
 # App
 ids "$PROFILE"

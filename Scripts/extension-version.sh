@@ -7,7 +7,7 @@
 #
 # Inputs = everything linked into or configuring the extension: the extension's own sources and entitlements, and the
 # Swift modules it links statically (DNSCore, DNSFilterCore, DNSProxyCore), the package manifest and the resolved versions of every
-# third-party dependency (SwiftNIO and friends are compiled into it), the extension target's block of the project definition (not the app's), and the
+# third-party dependency (SwiftNIO and friends are compiled into it; app-only packages such as Sparkle are not), the extension target's block of the project definition (not the app's), and the
 # shared build configuration files. UI-only changes (the app target, DesignSystem,
 # PlatformMacOS, Persistence, DNSProviders, tests, docs) are not inputs, so a UI-only release keeps the same extension version and
 # macOS does not replace or restart the extension.
@@ -23,7 +23,7 @@ inputs() {
     echo Configuration/Entitlements/Proxy.entitlements
     find Packages/DNSKit/Sources/DNSCore Packages/DNSKit/Sources/DNSFilterCore Packages/DNSKit/Sources/DNSProxyCore -type f -name '*.swift' | sort
     echo Packages/DNSKit/Package.swift
-    for f in Packages/DNSKit/Package.resolved DNSResolver.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved; do [[ -f "$f" ]] && echo "$f"; done
+    [[ -f Packages/DNSKit/Package.resolved ]] && echo Packages/DNSKit/Package.resolved
     find Configuration/Build -type f -name '*.xcconfig' ! -name 'ExtensionVersion.xcconfig' 2>/dev/null | sort
   } | sort -u
 }
@@ -33,6 +33,17 @@ hash_inputs() {
     echo project.yml:DNSResolverProxy; awk '/^  DNSResolverProxy:/{f=1;print;next} f&&/^  [A-Za-z]/{f=0} f' project.yml | shasum -a 256
     echo Info.plist; grep -v 'CFBundleVersion' Apps/macOS/ProxyExtension/Info.plist 2>/dev/null | shasum -a 256
   } | shasum -a 256 | cut -d' ' -f1
+}
+# The Xcode project's Package.resolved also pins app-only packages (Sparkle), so it is not hashed. Instead, every package the
+# extension links must be pinned there at exactly the revision DNSKit's Package.resolved (which is hashed) records.
+XCODE_PINS=DNSResolver.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+pins() { awk -F'"' '/"identity"/{id=$4} /"revision"/{print id, $4}' "$1" | sort; }
+check_pins() {
+  [[ -f "$XCODE_PINS" ]] || return 0
+  local missing
+  missing=$(comm -23 <(pins Packages/DNSKit/Package.resolved) <(pins "$XCODE_PINS"))
+  [[ -z "$missing" ]] || { echo "error: $XCODE_PINS pins the extension's packages differently from Packages/DNSKit/Package.resolved:" >&2
+                          print -r -- "$missing" >&2; exit 1; }
 }
 current_build() { sed -n 's/^EXTENSION_BUILD *= *//p' "$XC"; }
 # Replaces a file in one step (write a sibling, then rename), so a reader never sees it empty or half written.
@@ -47,6 +58,7 @@ if [[ "${1:-}" == --update ]]; then
   zsystem flock -t 120 -i 0.05 "$SELF" || { echo "error: another extension-version.sh --update is still running" >&2; exit 1; }
 fi
 [[ -f "$XC" ]] || { mkdir -p "$(dirname "$XC")"; replace "$XC" "EXTENSION_BUILD = 1"; }
+check_pins
 now=$(hash_inputs)
 recorded=$( [[ -f "$HASHFILE" ]] && cat "$HASHFILE" || echo none )
 case "${1:---print}" in

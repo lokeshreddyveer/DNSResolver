@@ -109,6 +109,7 @@ import Testing
             "NEDNSProxyManager": ["DNSProxyController.swift"],
             "NEDNSSettingsManager": ["NEDNSPlatform.swift"],
             "NSXPCConnection(machServiceName": ["ProxyEngine.swift"],
+            "SPUStandardUpdaterController": ["AppUpdater.swift"],
         ]
         let dirs = ["Apps/macOS/Sources", "Packages/DNSKit/Sources"]
         var found: [String: Set<String>] = [:]

@@ -1,7 +1,21 @@
 # Changelog
 
-Builds are numbered. Build 85 is the first signed public release. The extension has its own build number, which changes only
+Builds are numbered. Build 85 was the first signed public release; Build 87 replaces it. The extension has its own build number, which changes only
 when the extension's inputs change.
+
+## Build 87 (0.1.0) — 2026-12-26
+
+Replaces Build 85. Extension build 84 is unchanged, so updating does not replace or restart the extension.
+
+### Added
+- Automatic updates: **Check for Updates…** in the DNS Resolver menu, and an Updates section in Settings with daily automatic
+  checks (on by default), optional automatic download and install, **Check Now** and the time of the last check.
+- Every update is verified before it is opened: the update feed is signed, and each disk image carries an EdDSA signature
+  checked against the key built into the app.
+- Settings → About shows the build next to the version.
+
+### Changed
+- Third-party notices and Help → Acknowledgements include Sparkle (MIT) and the code it bundles.
 
 ## Build 85 (0.1.0) — 2026-12-25
 

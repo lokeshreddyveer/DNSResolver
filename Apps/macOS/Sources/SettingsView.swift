@@ -29,6 +29,7 @@ struct SettingsView: View {
                 if let error { Text(error).font(.system(size: 12)).foregroundStyle(Tone.bad.color) }
                 note("DNS keeps working when this app is closed: macOS applies the configuration itself.")
             }
+            card("Updates", symbol: "arrow.down.circle") { UpdatesCard() }
             card("DNS engine", symbol: "gearshape.2") {
                 proxyCard
             }
@@ -42,12 +43,13 @@ struct SettingsView: View {
             card("Privacy", symbol: "hand.raised") {
                 note("No accounts, analytics or telemetry. The app never records the names you look up.")
                 note("Profiles, your last selection and your filtering choices (lists, rules, rule groups and schedules) are stored only on this Mac. Diagnostics send test queries only when you press a button, and only to the resolver you are testing.")
+                note("Update checks ask GitHub for the latest release. They carry the app's version and nothing else, and you can turn them off above.")
             }
             card("About", symbol: "info.circle") {
                 HStack {
                     Text("Version").font(.system(size: 13))
                     Spacer()
-                    Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")
+                    Text(Self.versionText)
                         .font(.system(size: 13, design: .monospaced)).foregroundStyle(.white.opacity(0.7))
                 }
                 note(Bundle.main.object(forInfoDictionaryKey: "NSHumanReadableCopyright") as? String ?? "")
@@ -57,6 +59,14 @@ struct SettingsView: View {
         .padding(.horizontal, 32).padding(.vertical, 16)
         }
         .scrollEdgeFade()
+    }
+
+    /// "0.1.0 (87)": the public version and the app's build, which is what tells one update from the next.
+    static var versionText: String {
+        let info = Bundle.main.infoDictionary ?? [:]
+        let version = info["CFBundleShortVersionString"] as? String ?? "—"
+        guard let build = info["CFBundleVersion"] as? String else { return version }
+        return "\(version) (\(build))"
     }
 
     private func card<C: View>(_ title: String, symbol: String, @ViewBuilder content: () -> C) -> some View {
@@ -371,5 +381,44 @@ struct CapabilitiesList: View {
         case .notUsed, .noEffect, .waiting: .neutral
         case .unavailable, .limited: .warn
         }
+    }
+}
+
+/// Automatic checks, automatic installation and a manual check (Sparkle). Shown in a test build too, switched off.
+private struct UpdatesCard: View {
+    @State private var updater = AppUpdater.shared
+
+    var body: some View {
+        Toggle("Check for updates automatically", isOn: Binding(get: { updater.checksAutomatically },
+                                                               set: { updater.setChecksAutomatically($0) }))
+            .toggleStyle(TrailingSwitchStyle())
+            .disabled(!updater.isAvailable)
+            .accessibilityIdentifier("updates.autoCheck")
+            .onAppear { updater.refresh() }
+        Toggle("Download and install updates automatically", isOn: Binding(get: { updater.installsAutomatically },
+                                                                          set: { updater.setInstallsAutomatically($0) }))
+            .toggleStyle(TrailingSwitchStyle())
+            .disabled(!updater.isAvailable || !updater.checksAutomatically)
+            .accessibilityIdentifier("updates.autoInstall")
+        HStack {
+            Button("Check Now") { updater.checkForUpdates() }
+                .disabled(!updater.canCheck)
+                .accessibilityIdentifier("updates.checkNow")
+            Spacer()
+            if let last = updater.lastCheck {
+                Text("Last checked \(last.formatted(.relative(presentation: .named)))")
+                    .font(.system(size: 12)).foregroundStyle(.white.opacity(0.6))
+                    .accessibilityIdentifier("updates.lastCheck")
+            }
+        }
+        if updater.isAvailable {
+            note("Checked once a day. Every update is signed by Reddy Apps and verified before it is installed; the app then reopens with your settings as they were.")
+        } else {
+            note("Test build: it never checks for or installs updates.")
+        }
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text).font(.system(size: 12)).foregroundStyle(.white.opacity(0.6)).fixedSize(horizontal: false, vertical: true)
     }
 }
